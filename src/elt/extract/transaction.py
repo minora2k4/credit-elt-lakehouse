@@ -1,0 +1,100 @@
+"""Extract file giao dịch CSV: đọc bằng DuckDB (mọi cột là chuỗi gốc), kiểm tra tiêu đề và chất lượng."""
+
+import csv
+from pathlib import Path
+
+import duckdb
+
+from src.elt.load.config import TRANSACTION_COLUMN_NAMES, TRANSACTION_COLUMNS
+from src.elt.load.quality import LEVEL_ERROR, DataQualityReport
+
+REQUIRED_COLUMNS: list[str] = ["user", "card", "year", "month", "day", "time", "amount", "use_chip", "merchant_name", "mcc", "is_fraud"]
+INTEGER_COLUMNS: list[str] = ["user", "card", "year", "month", "day", "merchant_name", "mcc"]
+INTEGER_PATTERN: str = r"-?\d+"
+AMOUNT_PATTERN: str = r"\$-?\d+\.\d{2}"
+FRAUD_VALUES: tuple[str, ...] = ("Yes", "No")
+USE_CHIP_VALUES: tuple[str, ...] = ("Swipe Transaction", "Chip Transaction", "Online Transaction")
+
+
+def source_select_sql(path: Path) -> str:
+    """SQL DuckDB đọc file nguồn: mọi cột là chuỗi gốc, đổi tên sang snake_case, ô trống thành NULL.
+
+    Args:
+        path: File CSV giao dịch.
+
+    Returns:
+        Câu SELECT.
+    """
+    select_parts = []
+    for source_name, target_name in TRANSACTION_COLUMN_NAMES.items():
+        select_parts.append(f'"{source_name}" AS "{target_name}"')
+    return f"SELECT {', '.join(select_parts)} FROM read_csv('{path}', header = true, all_varchar = true)"
+
+
+def quality_sql(relation: str) -> str:
+    """SQL đếm dòng lỗi theo 4 nhóm: thiếu giá trị, ngày giờ sai, Use Chip lạ, sai định dạng số / tiền / Is Fraud.
+
+    Args:
+        relation: Bảng trong DuckDB có tên cột snake_case (``delta_scan(...)``, bảng tạm...).
+
+    Returns:
+        SQL trả về 1 dòng gồm 4 số đếm theo thứ tự trên.
+    """
+    null_conditions = []
+    for column in REQUIRED_COLUMNS:
+        null_conditions.append(f'"{column}" IS NULL')
+    format_conditions = [f"NOT regexp_full_match(amount, '{AMOUNT_PATTERN}')", f"is_fraud NOT IN {FRAUD_VALUES}"]
+    for column in INTEGER_COLUMNS:
+        format_conditions.append(f"NOT regexp_full_match(\"{column}\", '{INTEGER_PATTERN}')")
+    return f"""
+        SELECT
+            count_if({' OR '.join(null_conditions)}),
+            count_if(try_strptime("year" || '-' || "month" || '-' || "day" || ' ' || "time", '%Y-%m-%d %H:%M') IS NULL),
+            count_if(use_chip NOT IN {USE_CHIP_VALUES}),
+            count_if({' OR '.join(format_conditions)})
+        FROM {relation}
+    """
+
+
+def extract(path: Path, report: DataQualityReport) -> str:
+    """Kiểm tra tiêu đề file giao dịch rồi trả về câu SELECT đọc file (DuckDB đọc theo batch, không nạp cả file vào RAM).
+
+    Args:
+        path: File CSV giao dịch.
+        report: Nơi ghi kết quả kiểm tra chất lượng.
+
+    Returns:
+        Câu SELECT của ``source_select_sql``; việc ghi là của ``load``.
+
+    Raises:
+        DQError: Khi tiêu đề không khớp sources.yml.
+    """
+    with path.open(newline="", encoding="utf-8") as file:
+        header = next(csv.reader(file))  # dòng tiêu đề của file
+    header_match = header == TRANSACTION_COLUMNS
+    observed = f"{len(header)} cột khớp" if header_match else header
+    report.check("T1", LEVEL_ERROR, header_match, observed, "đúng tên và thứ tự cột trong sources.yml")
+    report.flush()
+    return source_select_sql(path)
+
+
+def validate(connection: duckdb.DuckDBPyConnection, relation: str, report: DataQualityReport) -> None:
+    """T2: mọi dòng của bảng đã ghi đủ giá trị bắt buộc, đúng định dạng, ngày giờ hợp lệ.
+
+    Args:
+        connection: Kết nối DuckDB.
+        relation: Bảng bronze, ví dụ ``delta_scan('s3://lake/bronze/cc_transactions')``.
+        report: Nơi ghi kết quả kiểm tra chất lượng.
+
+    Raises:
+        DQError: Khi có dòng sai.
+    """
+    missing, bad_datetime, bad_use_chip, bad_format = connection.sql(quality_sql(relation)).fetchone()
+    passed = missing + bad_datetime + bad_use_chip + bad_format == 0
+    observed = f"thiếu={missing}, ngày giờ sai={bad_datetime}, Use Chip lạ={bad_use_chip}, sai định dạng={bad_format}"
+    expected = (
+        f"{', '.join(REQUIRED_COLUMNS)} không rỗng; Year-Month-Day HH:MM hợp lệ; Use Chip thuộc {USE_CHIP_VALUES}; "
+        "Amount dạng $<số>.<2 số>, Is Fraud Yes/No, cột mã và ngày là số nguyên"
+    )
+    report.check("T2", LEVEL_ERROR, passed, observed, expected)
+    report.flush()

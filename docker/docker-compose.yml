@@ -1,0 +1,291 @@
+# Mọi giá trị lấy từ docker/.env; mỗi service chỉ liệt kê tên biến nó cần.
+
+x-airflow-common: &airflow-common
+  build:
+    context: ..
+    dockerfile: docker/airflow/Dockerfile
+    args:
+      AIRFLOW_VERSION: ${AIRFLOW_VERSION}
+  image: ${AIRFLOW_IMAGE_NAME}
+  user: "${AIRFLOW_UID}:0"
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR:
+    AIRFLOW__CORE__PARALLELISM:
+    AIRFLOW__CORE__AUTH_MANAGER:
+    AIRFLOW__CORE__FERNET_KEY:
+    AIRFLOW__CORE__DAGS_FOLDER:
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION:
+    AIRFLOW__CORE__LOAD_EXAMPLES:
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL:
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN:
+    AIRFLOW__API__SECRET_KEY:
+    AIRFLOW__API__WORKERS:
+    AIRFLOW__API_AUTH__JWT_SECRET:
+    AIRFLOW__API_AUTH__JWT_ISSUER:
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK:
+    AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL:
+    AIRFLOW_CONN_RUSTFS_LAKE:
+    AIRFLOW_CONN_RUSTFS_PII:
+    AIRFLOW_VAR_WAREHOUSE_PATH:
+    AIRFLOW_VAR_PAN_HMAC_KEY:
+    AIRFLOW_VAR_PII_ENCRYPTION_KEY:
+    AWS_ALLOW_HTTP:
+    AWS_S3_ALLOW_UNSAFE_RENAME:
+    PYTHONPATH:
+  volumes:
+    - ..:/opt/project
+    - airflow-logs:/opt/airflow/logs
+    - warehouse:/opt/warehouse
+  depends_on: &airflow-depends
+    postgres:
+      condition: service_healthy
+
+services:
+  # RustFS: object storage S3
+  rustfs:
+    image: ${RUSTFS_IMAGE}
+    environment:
+      RUSTFS_ACCESS_KEY:
+      RUSTFS_SECRET_KEY:
+      RUSTFS_VOLUMES:
+      RUSTFS_ADDRESS:
+      RUSTFS_CONSOLE_ADDRESS:
+      RUSTFS_CONSOLE_ENABLE:
+    volumes:
+      - rustfs-data:/data
+    ports:
+      - 127.0.0.1:${RUSTFS_S3_HOST_PORT}:9000
+      - 127.0.0.1:${RUSTFS_CONSOLE_HOST_PORT}:9001
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: ${RUSTFS_MEMORY}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  rustfs-init:
+    image: ${RUSTFS_IMAGE}
+    entrypoint: ["sh", "/init.sh"]
+    environment:
+      RUSTFS_ENDPOINT:
+      RUSTFS_ACCESS_KEY:
+      RUSTFS_SECRET_KEY:
+      LAKE_ACCESS_KEY:
+      LAKE_SECRET_KEY:
+      PII_ACCESS_KEY:
+      PII_SECRET_KEY:
+    volumes:
+      - ./rustfs/init.sh:/init.sh:ro
+      - ./rustfs/policies:/policies:ro
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    restart: "no"
+
+  # PostgreSQL: metadata Airflow + Superset
+  postgres:
+    image: ${POSTGRES_IMAGE}
+    environment:
+      POSTGRES_USER:
+      POSTGRES_PASSWORD:
+      POSTGRES_DB:
+      AIRFLOW_DB_NAME:
+      AIRFLOW_DB_USER:
+      AIRFLOW_DB_PASSWORD:
+      SUPERSET_DB_NAME:
+      SUPERSET_DB_USER:
+      SUPERSET_DB_PASSWORD:
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    deploy:
+      resources:
+        limits:
+          memory: ${POSTGRES_MEMORY}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  # Airflow 3: điều phối (LocalExecutor, Cosmos + dbt)
+  airflow-init:
+    <<: *airflow-common
+    user: "0:0"
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        chown -R "$${AIRFLOW_UID}:0" /opt/airflow/logs /opt/warehouse
+        # pool 1 chỗ cho task dbt: DuckDB chỉ cho một tiến trình ghi warehouse.duckdb
+        /entrypoint airflow pools set duckdb_warehouse 1 "DuckDB: một tiến trình ghi"
+        exec /entrypoint airflow version
+    environment:
+      <<: *airflow-env
+      AIRFLOW_UID:
+      _AIRFLOW_DB_MIGRATE:
+      _AIRFLOW_WWW_USER_CREATE:
+      _AIRFLOW_WWW_USER_USERNAME:
+      _AIRFLOW_WWW_USER_PASSWORD:
+    restart: "no"
+
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - 127.0.0.1:${AIRFLOW_HOST_PORT}:8080
+    deploy:
+      resources:
+        limits:
+          memory: ${AIRFLOW_APISERVER_MEMORY}
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      <<: *airflow-depends
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    # LocalExecutor chạy task (DuckDB, dbt) trong container này
+    deploy:
+      resources:
+        limits:
+          memory: ${AIRFLOW_SCHEDULER_MEMORY}
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      <<: *airflow-depends
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    deploy:
+      resources:
+        limits:
+          memory: ${AIRFLOW_DAG_PROCESSOR_MEMORY}
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      <<: *airflow-depends
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  airflow-triggerer:
+    <<: *airflow-common
+    command: triggerer
+    deploy:
+      resources:
+        limits:
+          memory: ${AIRFLOW_TRIGGERER_MEMORY}
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type TriggererJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      <<: *airflow-depends
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # MIS: SQL API (FastAPI) + dashboard, đọc gold trong warehouse.duckdb ở chế độ chỉ đọc
+  mis:
+    build: ./mis
+    image: ${MIS_IMAGE}
+    environment:
+      WAREHOUSE_PATH:
+    volumes:
+      - ..:/opt/project:ro
+      - warehouse:/opt/warehouse:ro
+    ports:
+      - 127.0.0.1:${MIS_HOST_PORT}:8000
+    deploy:
+      resources:
+        limits:
+          memory: ${MIS_MEMORY}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  # Superset: BI, nối DuckDB đọc gold (chỉ đọc)
+  superset-init:
+    build: ./superset
+    image: ${SUPERSET_IMAGE}
+    command: ["/app/docker/bank-init.sh"]
+    environment:
+      SUPERSET_SECRET_KEY:
+      SUPERSET_DATABASE_URI:
+      SUPERSET_ADMIN_USERNAME:
+      SUPERSET_ADMIN_PASSWORD:
+    volumes: &superset-volumes
+      - ./superset/superset_config.py:/app/pythonpath/superset_config.py:ro
+      - ./superset/init.sh:/app/docker/bank-init.sh:ro
+      - warehouse:/opt/warehouse:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  superset:
+    image: ${SUPERSET_IMAGE}
+    environment:
+      SUPERSET_SECRET_KEY:
+      SUPERSET_DATABASE_URI:
+      SERVER_WORKER_AMOUNT:
+      SERVER_THREADS_AMOUNT:
+    volumes: *superset-volumes
+    ports:
+      - 127.0.0.1:${SUPERSET_HOST_PORT}:8088
+    deploy:
+      resources:
+        limits:
+          memory: ${SUPERSET_MEMORY}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8088/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      superset-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  rustfs-data:
+  postgres-data:
+  airflow-logs:
+  warehouse:

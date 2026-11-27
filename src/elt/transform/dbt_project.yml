@@ -1,0 +1,37 @@
+name: bank
+version: "1.0.0"
+config-version: 2
+profile: bank
+
+model-paths: [models]
+seed-paths: [seeds]
+# Test SQL nằm ở tests/dbt của repo. target-path sâu thêm một cấp để file biên dịch của test (đường dẫn ../../../) vẫn nằm trong target/
+test-paths: ["../../../tests/dbt"]
+macro-paths: [macros]
+target-path: target/dbt
+clean-targets: [target, dbt_packages]
+
+models:
+  bank:
+    silver:
+      +materialized: table
+      +schema: silver
+      +tags: [silver]
+    gold:
+      +materialized: table
+      +schema: gold
+      +tags: [gold]
+
+seeds:
+  bank:
+    +schema: silver
+    dim_mcc:
+      +tags: [silver]
+      +column_types:
+        mcc: integer
+
+# Test riêng lẻ nằm trong tests/dbt/silver ở gốc repo; test khai báo trong file yml thừa kế tag của model hoặc seed
+tests:
+  bank:
+    silver:
+      +tags: [silver]

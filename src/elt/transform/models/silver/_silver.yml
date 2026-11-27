@@ -1,0 +1,57 @@
+version: 2
+
+# Mỗi test gắn meta.rule_id (mã rule S*) và meta.expected (điều kiện cần đạt); check_silver.py gom theo rule_id rồi ghi vào lake/ops/dq_results.
+# Rule phức tạp hơn viết ở tests/dbt/silver/*.sql (gốc repo). Điều bronze đã kiểm (định dạng, khoá nguồn, quan hệ 3 nguồn) không kiểm lại ở đây.
+# Danh sách rule: tests/RULES.md.
+seeds:
+  - name: dim_mcc
+    columns:
+      - name: mcc
+        data_tests:
+          - unique:
+              config: {meta: {rule_id: SM1, expected: "mcc duy nhất, có nhóm, đủ mọi MCC trong giao dịch"}}
+          - not_null:
+              config: {meta: {rule_id: SM1, expected: "mcc duy nhất, có nhóm, đủ mọi MCC trong giao dịch"}}
+      - name: mcc_group
+        data_tests:
+          - accepted_values:
+              arguments:
+                values:
+                  - Grocery
+                  - Fuel & Auto
+                  - Dining
+                  - Retail
+                  - Travel & Transport
+                  - Utilities & Telecom
+                  - Financial Services
+                  - Healthcare
+                  - Personal & Business Services
+                  - Entertainment
+                  - Wholesale & B2B
+                  - Government
+              config: {meta: {rule_id: SM1, expected: "mcc duy nhất, có nhóm, đủ mọi MCC trong giao dịch"}}
+          - not_null:
+              config: {meta: {rule_id: SM1, expected: "mcc duy nhất, có nhóm, đủ mọi MCC trong giao dịch"}}
+
+models:
+  - name: dim_card
+    columns:
+      - name: card_brand
+        data_tests:
+          - accepted_values:
+              arguments: {values: ['Visa', 'Mastercard', 'Amex', 'Discover']}
+              config: {meta: {rule_id: SC1, expected: "hãng, loại thẻ thuộc danh sách cho phép; hạn mức >= 0; tháng hết hạn không trước tháng mở tài khoản"}}
+      - name: card_type
+        data_tests:
+          - accepted_values:
+              arguments: {values: ['Credit', 'Debit', 'Debit (Prepaid)']}
+              config: {meta: {rule_id: SC1, expected: "hãng, loại thẻ thuộc danh sách cho phép; hạn mức >= 0; tháng hết hạn không trước tháng mở tài khoản"}}
+
+  - name: fct_transactions
+    columns:
+      - name: txn_key
+        data_tests:
+          - unique:
+              config: {meta: {rule_id: ST1, expected: "txn_key duy nhất, không rỗng"}}
+          - not_null:
+              config: {meta: {rule_id: ST1, expected: "txn_key duy nhất, không rỗng"}}

@@ -1,0 +1,26 @@
+# Bí mật và dữ liệu nguồn
+.env
+data/
+
+# Warehouse DuckDB
+*.duckdb
+*.duckdb.wal
+*.duckdb.tmp/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+.venv/
+
+# dbt
+src/elt/transform/target/
+src/elt/transform/logs/
+src/elt/transform/dbt_packages/
+src/elt/transform/.user.yml
+
+# Tài liệu và cấu hình chỉ dùng trên máy
+docs/DEVELOPMENT.md
+docs/SETUP.md
+docs/DESIGN.md

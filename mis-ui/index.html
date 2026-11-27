@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>MIS</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="style.css">
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="logo"><i></i><i></i><i></i><i></i></span>
+      <b>MIS</b>
+    </div>
+    <nav id="nav">
+      <button data-page="overview" data-icon="home" class="active">Tổng quan chi tiêu</button>
+      <button data-page="customers" data-icon="users">Khách hàng</button>
+      <button data-page="cards" data-icon="card">Thẻ</button>
+      <button data-page="risk" data-icon="shield">Rủi ro &amp; tuân thủ</button>
+      <button data-page="reports" data-icon="file">Báo cáo</button>
+    </nav>
+    <div class="sidebar-foot" data-icon="database" data-help="Dashboard đọc các bảng tổng hợp của tầng gold trong warehouse.duckdb ở chế độ chỉ đọc: không sửa được dữ liệu, không có giao dịch từng dòng hay thông tin định danh khách hàng.">Đọc từ tầng gold, chỉ đọc</div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <div>
+        <h1 id="page-title">Tổng quan chi tiêu</h1>
+      </div>
+      <div class="topbar-actions">
+        <form class="date-filter" id="date-control" data-help="Khoảng ngày áp dụng cho mọi biểu đồ có cột thời gian của trang. Bỏ trống hoặc bấm “Toàn bộ” để xem từ ngày đầu đến ngày dữ liệu cuối. Biểu đồ có nhãn “Ngày dữ liệu cuối” là ảnh chụp tại ngày dữ liệu cuối, không đổi theo khoảng ngày.">
+          <span data-icon="calendar"></span>
+          <label>Từ <input type="date" id="date-start" aria-label="Từ ngày"></label>
+          <label>Đến <input type="date" id="date-end" aria-label="Đến ngày"></label>
+          <button type="submit" class="button small">Áp dụng</button>
+          <button type="button" class="button ghost small" id="date-reset">Toàn bộ</button>
+        </form>
+        <span class="pill" id="snapshot-pill" data-icon="calendar" hidden><span id="as-of">Đang tải…</span></span>
+        <label class="select-pill" id="period-control" data-help="Độ dài một kỳ của các ô số liệu: tháng, tuần (tuần ISO, bắt đầu Thứ Hai) hoặc ngày. Ô số liệu lấy kỳ trọn vẹn gần nhất trong khoảng ngày đã chọn.">
+          <select id="period" aria-label="Kỳ báo cáo">
+            <option value="monthly" selected>Theo tháng</option>
+            <option value="weekly">Theo tuần</option>
+            <option value="daily">Theo ngày</option>
+          </select>
+        </label>
+      </div>
+    </header>
+    <div id="banner" hidden></div>
+
+    <!-- Tổng quan: tài chính và hành vi chi tiêu -->
+    <section id="overview" class="page active">
+      <h2 class="kpi-heading" id="totals-heading" data-help="Tổng của mọi ngày trong khoảng “Từ – Đến”. Bấm “Toàn bộ” để xem tổng toàn thời gian, hoặc chọn khoảng ngày khác rồi bấm “Áp dụng”."></h2>
+      <div id="total-cards" class="kpis"></div>
+      <h2 class="kpi-heading" id="period-heading" data-help="Số của một kỳ: kỳ trọn vẹn gần nhất trong khoảng ngày đã chọn (độ dài kỳ đổi ở ô “Theo tháng / tuần / ngày”), so với kỳ trước và cùng kỳ năm trước."></h2>
+      <div id="kpi-cards" class="kpis"></div>
+      <div class="row row-2-1">
+        <div class="panel">
+          <div class="panel-head">
+            <h2 data-help="Doanh số (TPV, trục trái, USD) và số giao dịch (trục phải) theo tháng hoặc theo năm trong khoảng ngày đã chọn. Nét đứt là kỳ chưa đủ dữ liệu: tháng hoặc năm không nằm trọn trong khoảng ngày.">Xu hướng doanh số và số giao dịch</h2>
+            <label class="select-pill small"><select id="trend-range" aria-label="Khoảng thời gian">
+              <option value="24">24 tháng cuối của khoảng</option>
+              <option value="all">Toàn bộ theo tháng</option>
+              <option value="year">Theo năm</option>
+            </select></label>
+          </div>
+          <div class="chart tall" id="chart-trend"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2 data-help="Các con số đáng chú ý trong khoảng ngày: năm trọn vẹn gần nhất so với năm trước, tháng cao điểm mùa vụ, nhóm ngành chi tiêu lớn nhất và tỉ trọng giao dịch trực tuyến.">Điểm nổi bật</h2></div>
+          <ul id="highlights" class="highlights"></ul>
+        </div>
+      </div>
+      <div class="row row-1-1">
+        <div class="panel">
+          <div class="panel-head">
+            <h2 data-help="Nhóm ngành hàng (gộp từ mã MCC – Merchant Category Code, mã ngành của nơi bán) xếp theo giá trị ròng = doanh số − hoàn tiền. Phần trăm là tỉ trọng trong tổng giá trị ròng của mọi nhóm. Chọn số nhóm cần xem ở ô bên phải.">Top <span id="top-mcc-n">10</span> nhóm ngành hàng theo giá trị ròng</h2>
+            <label class="select-pill small"><select id="top-mcc-select" data-top="top-mcc" aria-label="Số nhóm ngành">
+              <option value="5">Top 5</option><option value="10" selected>Top 10</option><option value="all">Tất cả</option>
+            </select></label>
+          </div>
+          <ul id="top-mcc" class="bars"></ul>
+          <p class="axis-caption"><span>Nhóm ngành hàng</span><span>Giá trị ròng (USD) · tỉ trọng</span></p>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2 data-help="Tỉ trọng số giao dịch theo phương thức: Chip (thẻ có chip EMV cắm vào máy), Swipe (quẹt dải từ), Online (mua trực tuyến, không dùng thẻ vật lý).">Cơ cấu phương thức giao dịch</h2></div>
+          <div class="donut-row">
+            <div class="chart" id="chart-channel-donut"></div>
+            <ul id="channel-legend" class="legend-list"></ul>
+          </div>
+        </div>
+      </div>
+      <div class="row row-1-1">
+        <div class="panel">
+          <div class="panel-head"><h2 data-help="Chỉ số mùa vụ của mỗi tháng = giá trị ròng của tháng ÷ trung bình một tháng của năm đó, lấy trung bình qua các năm có đủ 12 tháng trọn vẹn trong khoảng ngày. 0% là bằng trung bình năm; +10% là cao hơn trung bình 10%.">Tính mùa vụ: giá trị ròng mỗi tháng so với trung bình năm</h2></div>
+          <div class="chart" id="chart-season"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2 data-help="Mỗi cột là một năm trong khoảng ngày; các phần màu là tỉ trọng số giao dịch của từng phương thức trong năm đó, cộng lại 100%.">Tỉ trọng số giao dịch theo phương thức qua các năm</h2></div>
+          <div class="chart" id="chart-channel-years"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Khách hàng -->
+    <section id="customers" class="page">
+      <div id="customer-cards" class="kpis"></div>
+      <div class="row row-1-1">
+        <div class="panel">
+          <div class="panel-head"><h2 data-help="Cột (trục trái): chi tiêu ròng trung bình của một khách trong 12 tháng dương lịch tính đến hết tháng chứa ngày “Đến”. Đường (trục phải): tỉ lệ nợ / thu nhập trung vị của nhóm.">Chi tiêu và nợ / thu nhập theo nhóm tuổi</h2></div>
+          <div class="chart" id="chart-age"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2 data-help="Cột (trục trái): chi tiêu ròng trung bình của một khách trong 12 tháng dương lịch tính đến hết tháng chứa ngày “Đến”. Đường (trục phải): tỉ lệ nợ / thu nhập trung vị của nhóm. Nhóm thu nhập theo thu nhập năm của khách.">Chi tiêu và nợ / thu nhập theo nhóm thu nhập</h2></div>
+          <div class="chart" id="chart-income"></div>
+        </div>
+      </div>
+      <div class="row row-2-1">
+        <div class="panel">
+          <div class="panel-head">
+            <h2 data-help="Biểu đồ hộp: mỗi hộp là phân bố tổng hạn mức (cộng mọi thẻ) của khách trong một nhóm thu nhập. Đáy hộp là Q1 (25% khách thấp hơn), vạch giữa là trung vị, đỉnh hộp là Q3 (75%), hai râu là thấp nhất và cao nhất.">Tổng hạn mức tín dụng của khách theo nhóm thu nhập</h2>
+            <span class="tag" data-help="Hạn mức là ảnh chụp tại ngày dữ liệu cuối, không đổi theo khoảng ngày.">Ngày dữ liệu cuối</span>
+          </div>
+          <div class="chart" id="chart-limit-box"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2 data-help="RFM chấm điểm 1–5 theo Recency (lần mua gần nhất cách bao lâu), Frequency (số giao dịch) và Monetary (chi tiêu) trong 365 ngày tính đến ngày dữ liệu cuối. Champions: R, F, M đều ≥ 4. Loyal: R ≥ 3 và F ≥ 3. Potential: R ≥ 3. At risk: R = 2 (mua lần cuối 3–12 tháng trước). Lost: R = 1 (hơn 1 năm chưa mua).">Phân khúc khách hàng (RFM)</h2>
+            <span class="tag" data-help="Phân khúc RFM được tính sẵn ở gold tại ngày dữ liệu cuối, không đổi theo khoảng ngày.">Ngày dữ liệu cuối</span>
+          </div>
+          <div class="chart" id="chart-segments"></div>
+        </div>
+      </div>
+      <div class="row">
+        <div class="panel">
+          <div class="panel-head">
+            <h2 data-help="Các bang (nơi khách ở) có nhiều chủ thẻ nhất. Cột: số khách (trục trái). Đường liền: chi tiêu ròng trung bình 12 tháng của một khách (trục phải). Đường đứt: nợ / thu nhập trung vị (trục phải thứ hai, đọc giá trị khi di chuột).">Top <span id="top-states-n">15</span> bang nhiều khách nhất: số khách, chi tiêu và nợ / thu nhập</h2>
+            <label class="select-pill small"><select id="top-states-select" data-top="states" aria-label="Số bang">
+              <option value="5">Top 5</option><option value="10">Top 10</option><option value="15" selected>Top 15</option><option value="20">Top 20</option><option value="30">Top 30</option><option value="all">Tất cả</option>
+            </select></label>
+          </div>
+          <div class="chart" id="chart-states"></div>
+        </div>
+      </div>
+      <div class="row">
+        <div class="panel">
+          <div class="panel-head">
+            <h2 data-help="Ma trận giữ chân (cohort): hàng là năm khách giao dịch lần đầu trong khoảng ngày đã chọn (kèm số khách), cột là số năm sau năm đầu, ô là % khách của hàng đó vẫn còn giao dịch trong năm ấy. Tính theo tháng: lấy cả tháng chứa ngày “Từ” và ngày “Đến”.">Ma trận giữ chân khách hàng (cohort)</h2>
+          </div>
+          <div class="chart cohort" id="chart-cohort"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Thẻ -->
+    <section id="cards" class="page">
+      <div id="card-cards" class="kpis"></div>
+      <div class="row row-1-1">
+        <div class="panel">
+          <div class="panel-head"><h2 data-help="Tỉ trọng số thẻ theo tổ chức thẻ (Visa, Mastercard, Amex, Discover), kèm số thẻ và hạn mức trung bình một thẻ.">Thị phần theo tổ chức thẻ</h2></div>
+          <div class="donut-row">
+            <div class="chart" id="chart-brand-donut"></div>
+            <ul id="brand-legend" class="legend-list"></ul>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2 data-help="Cột (trục trái): số thẻ của mỗi loại: Credit (thẻ tín dụng), Debit (thẻ ghi nợ, trừ tiền tài khoản), Debit (Prepaid) (thẻ trả trước). Đường (trục phải): hạn mức trung bình một thẻ.">Loại thẻ: số thẻ và hạn mức trung bình</h2></div>
+          <div class="chart" id="chart-card-types"></div>
+        </div>
+      </div>
+      <div class="row">
+        <div class="panel">
+          <div class="panel-head"><h2 data-help="Mỗi dòng là một nhóm tổ chức thẻ × loại thẻ × có chip hay không. Di chuột vào tiêu đề cột để xem định nghĩa.">Hiệu quả từng dòng thẻ</h2></div>
+          <div class="table-wrap"><table id="card-table"></table></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Rủi ro, lỗi hệ thống, bảo mật -->
+    <section id="risk" class="page">
+      <div id="risk-cards" class="kpis"></div>
+      <div class="row row-1-1">
+        <div class="panel">
+          <div class="panel-head"><h2 data-help="Biểu đồ Pareto: cột là số lần xuất hiện của từng loại lỗi (trục trái), xếp giảm dần; đường là % cộng dồn (trục phải). Vạch 80% cho thấy vài loại lỗi đầu gây ra phần lớn lỗi. Một giao dịch có thể có nhiều lỗi. Tính theo tháng: lấy cả tháng chứa ngày “Từ” và ngày “Đến”.">Pareto nguyên nhân lỗi giao dịch</h2></div>
+          <div class="chart" id="chart-pareto"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2 data-help="Số lần xuất hiện của từng loại lỗi, chia theo phương thức giao dịch (Chip, Swipe, Online). Tính theo tháng như biểu đồ Pareto.">Lỗi theo loại và phương thức giao dịch</h2></div>
+          <div class="chart" id="chart-error-channel"></div>
+        </div>
+      </div>
+      <div class="row row-1-1">
+        <div class="panel">
+          <div class="panel-head"><h2 data-help="Tỉ lệ lỗi = số giao dịch có lỗi ÷ số giao dịch (trục trái). Tỉ lệ gian lận = số giao dịch gian lận ÷ số giao dịch (trục phải), theo từng phương thức.">Tỉ lệ lỗi và gian lận theo phương thức giao dịch</h2></div>
+          <div class="chart" id="chart-channel-risk"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2 data-help="Tỉ lệ lỗi (trục trái) và tỉ lệ gian lận (trục phải) của từng tháng, tối đa 120 tháng cuối của khoảng ngày.">Xu hướng tỉ lệ lỗi và gian lận theo tháng</h2></div>
+          <div class="chart" id="chart-risk-trend"></div>
+        </div>
+      </div>
+      <div class="row row-1-1">
+        <div class="panel">
+          <div class="panel-head">
+            <h2 data-help="Mỗi ô là tỉ lệ gian lận của các giao dịch diễn ra vào thứ và giờ đó (giờ địa phương của giao dịch). Ô càng đỏ thì tỉ lệ càng cao.">Tỉ lệ gian lận theo thứ và giờ</h2>
+            <span class="tag" data-help="Bảng gold fraud_hour_dow không có cột ngày nên biểu đồ luôn tính trên toàn bộ dữ liệu, không đổi theo khoảng ngày.">Toàn bộ dữ liệu</span>
+          </div>
+          <div class="chart" id="chart-fraud-heat"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2 data-help="Tỉ lệ gian lận = số giao dịch gian lận ÷ số giao dịch của từng nhóm ngành hàng, xếp giảm dần. Chọn số nhóm cần xem ở ô bên phải.">Top <span id="top-fraud-mcc-n">12</span> nhóm ngành hàng theo tỉ lệ gian lận</h2>
+            <label class="select-pill small"><select id="top-fraud-mcc-select" data-top="fraud-mcc" aria-label="Số nhóm ngành">
+              <option value="5">Top 5</option><option value="10">Top 10</option><option value="all" selected>Tất cả</option>
+            </select></label>
+          </div>
+          <div class="chart" id="chart-fraud-mcc"></div>
+        </div>
+      </div>
+      <div class="row">
+        <div class="panel">
+          <div class="panel-head">
+            <h2 data-help="Các bang (nơi bán, không tính giao dịch online và nước ngoài) có tỉ lệ gian lận = số giao dịch gian lận ÷ số giao dịch cao nhất. Tính theo tháng: lấy cả tháng chứa ngày “Từ” và ngày “Đến”. Chọn số bang ở ô bên phải.">Top <span id="top-fraud-state-n">15</span> bang có tỉ lệ gian lận cao nhất</h2>
+            <label class="select-pill small"><select id="top-fraud-state-select" data-top="fraud-state" aria-label="Số bang">
+              <option value="5">Top 5</option><option value="10">Top 10</option><option value="15" selected>Top 15</option><option value="20">Top 20</option><option value="30">Top 30</option><option value="all">Tất cả</option>
+            </select></label>
+          </div>
+          <div class="chart" id="chart-fraud-state"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Báo cáo định kỳ: xem trên trang, tải Excel, in / lưu PDF -->
+    <section id="reports" class="page">
+      <article class="panel report" id="report-reconciliation">
+        <div class="panel-head">
+          <div>
+            <h2 data-help="Chứng minh dữ liệu không bị mất hay trùng khi đi qua các tầng: số dòng, tổng tiền và số giao dịch gian lận theo từng năm phải khớp giữa nguồn → bronze → silver → gold. Luôn tính trên toàn bộ dữ liệu.">Báo cáo đối soát dữ liệu</h2>
+            <p class="muted small-text">Số dòng và tổng tiền qua từng bước: nguồn → bronze → silver → gold</p>
+          </div>
+          <div class="report-actions">
+            <a class="button" href="/reports/reconciliation.xlsx" data-icon="download">Tải Excel</a>
+            <button class="button ghost" data-print="report-reconciliation" data-icon="printer">In / lưu PDF</button>
+          </div>
+        </div>
+        <div id="recon-status" class="report-status"></div>
+        <div id="recon-cards" class="kpis compact"></div>
+        <h3>Các bước của lần chạy thành công gần nhất</h3>
+        <div class="table-wrap"><table id="recon-steps"></table></div>
+        <h3>Rule đối soát</h3>
+        <div class="table-wrap"><table id="recon-rules"></table></div>
+        <h3>Tổng theo năm (gold)</h3>
+        <div class="table-wrap scroll"><table id="recon-yearly"></table></div>
+      </article>
+
+      <article class="panel report" id="report-credit">
+        <div class="panel-head">
+          <div>
+            <h2 data-help="Danh sách khách cần theo dõi rủi ro tín dụng tại ngày dữ liệu cuối: nợ cao so với thu nhập năm, hoặc chi tiêu trung bình tháng chiếm phần lớn tổng hạn mức. Chỉ có user_id và các nhóm, không có thông tin định danh.">Báo cáo phân khúc rủi ro tín dụng</h2>
+            <p class="muted small-text" id="credit-thresholds"></p>
+          </div>
+          <div class="report-actions">
+            <a class="button" href="/reports/credit-risk.xlsx" data-icon="download">Tải Excel</a>
+            <button class="button ghost" data-print="report-credit" data-icon="printer">In / lưu PDF</button>
+          </div>
+        </div>
+        <div id="credit-cards" class="kpis compact"></div>
+        <h3>Theo nhóm thu nhập × nhóm FICO</h3>
+        <div class="table-wrap"><table id="credit-groups"></table></div>
+        <h3 id="credit-list-title">Khách cần theo dõi</h3>
+        <div class="table-wrap scroll"><table id="credit-customers"></table></div>
+      </article>
+    </section>
+  </div>
+  <div id="help-tip" role="tooltip" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+# dbt-duckdb: silver nằm trong một file DuckDB, bronze đọc từ RustFS bằng delta_scan.
+# Khoá S3 không nằm ở đây: task Airflow lấy từ Connection rustfs_lake rồi truyền qua biến môi trường
+bank:
+  target: silver
+  outputs:
+    silver:
+      type: duckdb
+      path: "{{ env_var('WAREHOUSE_PATH', '/opt/warehouse/warehouse.duckdb') }}"
+      schema: silver
+      threads: 1
+      extensions: [httpfs, delta]
+      settings:
+        memory_limit: 1GB
+        threads: 2
+        preserve_insertion_order: false
+        TimeZone: UTC
+      secrets:
+        - type: s3
+          key_id: "{{ env_var('S3_KEY_ID', '') }}"
+          secret: "{{ env_var('S3_SECRET', '') }}"
+          endpoint: "{{ env_var('S3_ENDPOINT', 'rustfs:9000') }}"
+          region: "{{ env_var('S3_REGION', 'us-east-1') }}"
+          url_style: path
+          use_ssl: false
+          scope: s3://lake

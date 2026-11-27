@@ -1,0 +1,78 @@
+# Mô tả nguồn dữ liệu (đường dẫn, cột) và vị trí lưu trữ cho ingestion B1.
+
+lake:
+  bronze: s3://lake/bronze
+  pii: s3://pii
+  ops: s3://lake/ops
+
+users:
+  path: data/sd254_users.json
+  # Thứ tự trường như trong file; user = vị trí phần tử (nguồn không có ID)
+  fields:
+    - Person
+    - Current Age
+    - Retirement Age
+    - Birth Year
+    - Birth Month
+    - Gender
+    - Address
+    - Apartment
+    - City
+    - State
+    - Zipcode
+    - Latitude
+    - Longitude
+    - Per Capita Income - Zipcode
+    - Yearly Income - Person
+    - Total Debt
+    - FICO Score
+    - Num Credit Cards
+  optional_fields:
+    - Apartment
+  # PII trực tiếp: mã hoá Fernet, chỉ ghi vào bucket pii
+  pii_fields:
+    - Person
+    - Address
+    - Apartment
+    - Latitude
+    - Longitude
+    - Birth Month
+
+cards:
+  path: data/sd254_cards.csv
+  columns:
+    - User
+    - CARD INDEX
+    - Card Brand
+    - Card Type
+    - Card Number
+    - Expires
+    - CVV
+    - Has Chip
+    - Cards Issued
+    - Credit Limit
+    - Acct Open Date
+    - Year PIN last Changed
+    - Card on Dark Web
+
+transactions:
+  path: data/credit_card_transactions-ibm_v2.csv
+  # Thứ tự cột như trong file
+  columns:
+    - User
+    - Card
+    - Year
+    - Month
+    - Day
+    - Time
+    - Amount
+    - Use Chip
+    - Merchant Name
+    - Merchant City
+    - Merchant State
+    - Zip
+    - MCC
+    - Errors?
+    - Is Fraud?
+  # Số dòng mỗi lô khi đọc và ghi
+  batch_rows: 1000000

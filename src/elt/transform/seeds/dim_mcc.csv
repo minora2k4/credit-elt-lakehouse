@@ -1,0 +1,110 @@
+mcc,description,mcc_group
+1711,"Heating, Plumbing, Air Conditioning Contractors",Personal & Business Services
+3000,Airline - United,Travel & Transport
+3001,Airline - American,Travel & Transport
+3005,Airline - British Airways,Travel & Transport
+3006,Airline - Japan Airlines,Travel & Transport
+3007,Airline - Air France,Travel & Transport
+3008,Airline - Lufthansa,Travel & Transport
+3009,Airline - Air Canada,Travel & Transport
+3058,Airline - Delta,Travel & Transport
+3066,Airline - Southwest,Travel & Transport
+3075,Airline - Singapore Airlines,Travel & Transport
+3132,Airline - Frontier,Travel & Transport
+3144,Airline - Virgin Atlantic,Travel & Transport
+3174,Airline - JetBlue,Travel & Transport
+3256,Airline - Alaska,Travel & Transport
+3260,Airline - Spirit,Travel & Transport
+3359,Car Rental - Payless,Travel & Transport
+3387,Car Rental - Alamo,Travel & Transport
+3389,Car Rental - Avis,Travel & Transport
+3390,Car Rental - Dollar,Travel & Transport
+3393,Car Rental - National,Travel & Transport
+3395,Car Rental - Thrifty,Travel & Transport
+3405,Car Rental - Enterprise,Travel & Transport
+3504,Hotel - Hilton,Travel & Transport
+3509,Hotel - Marriott,Travel & Transport
+3596,Hotel - chain-specific code,Travel & Transport
+3640,Hotel - chain-specific code,Travel & Transport
+3684,Hotel - chain-specific code,Travel & Transport
+3722,Hotel - chain-specific code,Travel & Transport
+3730,Hotel - chain-specific code,Travel & Transport
+3771,Hotel - chain-specific code,Travel & Transport
+3775,Hotel - chain-specific code,Travel & Transport
+3780,Hotel - chain-specific code,Travel & Transport
+4111,Local and Suburban Commuter Transportation,Travel & Transport
+4112,Passenger Railways,Travel & Transport
+4121,Taxicabs and Limousines,Travel & Transport
+4131,Bus Lines,Travel & Transport
+4214,Motor Freight Carriers and Trucking,Wholesale & B2B
+4411,Steamship and Cruise Lines,Travel & Transport
+4511,Airlines and Air Carriers,Travel & Transport
+4722,Travel Agencies and Tour Operators,Travel & Transport
+4784,Tolls and Bridge Fees,Travel & Transport
+4814,Telecommunication Services,Utilities & Telecom
+4829,Money Transfer,Financial Services
+4899,"Cable, Satellite and Pay Television",Utilities & Telecom
+4900,"Utilities - Electric, Gas, Water, Sanitary",Utilities & Telecom
+5045,Computers and Peripheral Equipment (wholesale),Wholesale & B2B
+5094,"Precious Stones, Metals, Watches, Jewelry (wholesale)",Wholesale & B2B
+5192,"Books, Periodicals, Newspapers (wholesale)",Wholesale & B2B
+5193,"Florists' Supplies, Nursery Stock, Flowers (wholesale)",Wholesale & B2B
+5211,Building Materials and Lumber Stores,Retail
+5251,Hardware Stores,Retail
+5261,Nurseries and Lawn and Garden Supply,Retail
+5300,Wholesale Clubs,Retail
+5310,Discount Stores,Retail
+5311,Department Stores,Retail
+5411,Grocery Stores and Supermarkets,Grocery
+5499,Miscellaneous Food Stores,Grocery
+5533,Automotive Parts and Accessories,Fuel & Auto
+5541,Service Stations,Fuel & Auto
+5621,Women's Ready-to-Wear Stores,Retail
+5651,Family Clothing Stores,Retail
+5655,Sports and Riding Apparel Stores,Retail
+5661,Shoe Stores,Retail
+5712,Furniture and Home Furnishings,Retail
+5719,Miscellaneous Home Furnishing Stores,Retail
+5722,Household Appliance Stores,Retail
+5732,Electronics Stores,Retail
+5733,"Music Stores, Musical Instruments",Retail
+5812,"Eating Places, Restaurants",Dining
+5813,"Drinking Places (Bars, Taverns)",Dining
+5814,Fast Food Restaurants,Dining
+5815,"Digital Goods - Media (Books, Movies, Music)",Entertainment
+5816,Digital Goods - Games,Entertainment
+5912,Drug Stores and Pharmacies,Healthcare
+5921,"Package Stores (Beer, Wine, Liquor)",Grocery
+5932,Antique Shops,Retail
+5941,Sporting Goods Stores,Retail
+5942,Book Stores,Retail
+5947,"Gift, Card, Novelty Shops",Retail
+5970,Artist's Supply and Craft Shops,Retail
+5977,Cosmetic Stores,Retail
+6300,Insurance Sales and Underwriting,Financial Services
+7011,"Lodging - Hotels, Motels, Resorts",Travel & Transport
+7210,"Laundry, Cleaning, Garment Services",Personal & Business Services
+7230,Beauty and Barber Shops,Personal & Business Services
+7276,Tax Preparation Services,Personal & Business Services
+7349,Cleaning and Maintenance Services,Personal & Business Services
+7393,"Detective, Protective, Armored Car Services",Personal & Business Services
+7531,Automotive Body Repair Shops,Fuel & Auto
+7538,Automotive Service Shops,Fuel & Auto
+7542,Car Washes,Fuel & Auto
+7549,Towing Services,Fuel & Auto
+7801,Government-Licensed Online Casinos,Entertainment
+7802,Government-Licensed Horse and Dog Racing,Entertainment
+7832,Motion Picture Theaters,Entertainment
+7922,Theatrical Producers and Ticket Agencies,Entertainment
+7995,Betting and Wagering,Entertainment
+7996,"Amusement Parks, Carnivals",Entertainment
+8011,Doctors,Healthcare
+8021,Dentists and Orthodontists,Healthcare
+8041,Chiropractors,Healthcare
+8043,Opticians and Optical Goods,Healthcare
+8049,Podiatrists,Healthcare
+8062,Hospitals,Healthcare
+8099,Medical Services and Health Practitioners,Healthcare
+8111,Legal Services and Attorneys,Personal & Business Services
+8931,"Accounting, Auditing, Bookkeeping",Personal & Business Services
+9402,Postal Services - Government Only,Government

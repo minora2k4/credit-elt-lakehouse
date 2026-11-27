@@ -1,0 +1,11 @@
+version: 2
+
+# Bronze: bảng Delta trên RustFS, đọc trực tiếp bằng delta_scan (không chép về DuckDB)
+sources:
+  - name: bronze
+    meta:
+      external_location: "delta_scan('s3://lake/bronze/{name}')"
+    tables:
+      - name: users
+      - name: cards
+      - name: cc_transactions
