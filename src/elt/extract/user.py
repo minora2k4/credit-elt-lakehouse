@@ -124,6 +124,43 @@ def validate_users(records: list[dict], users: pd.DataFrame, report: DataQuality
     report.check("U3", LEVEL_ERROR, not leaked_columns, leaked_columns, "users không có cột PII trực tiếp")
 
 
+def row_problems(records: list[dict], users: pd.DataFrame) -> list[str | None]:
+    """U1 cho từng bản ghi (dùng cho sự kiện Kafka của B3): đủ trường, không có trường lạ, giá trị đúng định dạng nguồn.
+
+    Khác ``validate_users``: không kiểm tra ``user`` duy nhất, vì một lô sự kiện có thể sửa cùng một user nhiều lần.
+
+    Args:
+        records: Bản ghi users (``data`` của sự kiện).
+        users: DataFrame users đã bỏ PII, cùng thứ tự với ``records``, index 0..n-1.
+
+    Returns:
+        Mỗi bản ghi một phần tử: None nếu đạt, hoặc lý do không đạt.
+    """
+    allowed = set(SOURCES["users"]["fields"])
+    required = allowed - set(SOURCES["users"]["optional_fields"])
+    problems: list[str | None] = []
+    for record in records:
+        keys = set(record.keys())
+        if not required <= keys:
+            problems.append(f"thiếu trường {sorted(required - keys)}")
+        elif keys - allowed:
+            problems.append(f"trường lạ {sorted(keys - allowed)}")
+        else:
+            problems.append(None)
+
+    contract = USERS_CONTRACT.update_column(USER_POSITION_COLUMN, unique=False)
+    try:
+        contract.validate(users, lazy=True)
+    except pandera.errors.SchemaErrors as error:
+        for case in error.failure_cases.itertuples():
+            reason = f"{case.column}={case.failure_case!r} không đạt {case.check}"
+            rows = range(len(records)) if pd.isna(case.index) else [int(case.index)]  # lỗi cả cột (sai kiểu) tính cho mọi dòng
+            for row in rows:
+                if problems[row] is None:
+                    problems[row] = reason
+    return problems
+
+
 def extract(path: Path, report: DataQualityReport, encryption_key: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Đọc users.json, kiểm tra, tách PII và mã hoá. Chưa có cột metadata; việc ghi là của ``load``.
 

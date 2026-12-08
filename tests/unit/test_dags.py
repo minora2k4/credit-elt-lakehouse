@@ -78,3 +78,21 @@ def test_changed_sources_when_never_loaded(source_files: dict[str, Path], monkey
     monkeypatch.setattr(bronze, "read_ops_table", lambda uri: pd.DataFrame())
 
     assert bronze.find_changed_sources() == bronze.SOURCE_NAMES
+
+
+def test_stream_loads_in_order_and_short_circuits_before_dbt() -> None:
+    dag = load_dag_module("cc_stream").cc_stream()
+
+    assert dag.dag_id == "cc_stream"
+    assert dag.max_active_runs == 1
+    order = ["check_lake_idle", "ensure_topics_and_tables", "ingest_user_events", "ingest_card_events", "ingest_txn_events", "has_new_events",
+             "dq_stream", "clear_dbt_results", "dbt_silver", "dbt_test", "check_silver", "dbt_gold", "check_gold", "publish_ops"]
+    for upstream, downstream in zip(order, order[1:]):
+        assert downstream_ids(dag, upstream) == {downstream}
+    for task_id in ("check_lake_idle", "has_new_events"):
+        assert dag.get_task(task_id).task_type == "_ShortCircuitDecoratedOperator"
+    for task_id in ("dbt_silver", "dbt_test", "dbt_gold", "check_gold", "publish_ops"):
+        assert dag.get_task(task_id).pool == "duckdb_warehouse"
+    assert "--select tag:gold" in dag.get_task("dbt_gold").bash_command
+    for task_id in ("check_silver", "check_gold", "publish_ops"):
+        assert dag.get_task(task_id).trigger_rule == "all_done"

@@ -33,6 +33,10 @@ svg.icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-w
 .topbar-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .pill, .select-pill { display: inline-flex; align-items: center; gap: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; font-weight: 500; box-shadow: var(--shadow); }
 .select-pill { padding: 0; }
+.select-pill[data-icon] { padding-left: 12px; gap: 0; }
+.select-pill[data-icon] select { padding-left: 6px; }
+.pill.live.updating { color: #b45309; border-color: #f5c37a; }
+.pill.live.fresh { color: #15803d; border-color: #86d4a5; background: #e7f7ee; transition: background 0.6s; }
 .select-pill select { appearance: none; border: 0; background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' fill='none' stroke='%2364748b' stroke-width='2'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E") no-repeat right 10px center; color: var(--text); font: inherit; font-weight: 500; padding: 8px 32px 8px 12px; cursor: pointer; }
 .select-pill.small select { font-size: 13px; padding: 6px 30px 6px 10px; }
 .select-pill select option { color: #0f172a; }
@@ -116,6 +120,7 @@ tr.total td { font-weight: 700; }
 .button.ghost { background: transparent; color: var(--accent); }
 .report-status { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 10px; margin-bottom: 14px; font-weight: 500; }
 .report-status.ok { background: #e7f7ee; color: #15803d; } .report-status.bad { background: #fde8ec; color: #be123c; }
+.report-status.idle { background: var(--accent-soft); color: var(--accent); }
 
 /* Màn hình hẹp: thanh điều hướng lên trên, lưới một cột */
 @media (max-width: 1100px) { .row-2-1, .row-1-1 { grid-template-columns: minmax(0, 1fr); } }

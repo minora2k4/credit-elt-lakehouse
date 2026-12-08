@@ -31,6 +31,7 @@ x-airflow-common: &airflow-common
     AIRFLOW_VAR_PII_ENCRYPTION_KEY:
     AWS_ALLOW_HTTP:
     AWS_S3_ALLOW_UNSAFE_RENAME:
+    KAFKA_BOOTSTRAP_SERVERS:
     PYTHONPATH:
   volumes:
     - ..:/opt/project
@@ -38,6 +39,8 @@ x-airflow-common: &airflow-common
     - warehouse:/opt/warehouse
   depends_on: &airflow-depends
     postgres:
+      condition: service_healthy
+    kafka:
       condition: service_healthy
 
 services:
@@ -115,6 +118,39 @@ services:
       timeout: 5s
       retries: 10
       start_period: 5s
+    restart: unless-stopped
+
+  # Kafka (KRaft, một node): hàng đợi sự kiện thay đổi của B3; topic do src/stream tạo theo configs/sources.yml
+  kafka:
+    image: ${KAFKA_IMAGE}
+    environment:
+      KAFKA_NODE_ID:
+      KAFKA_PROCESS_ROLES:
+      KAFKA_LISTENERS:
+      KAFKA_ADVERTISED_LISTENERS:
+      KAFKA_CONTROLLER_LISTENER_NAMES:
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP:
+      KAFKA_CONTROLLER_QUORUM_VOTERS:
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR:
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR:
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR:
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS:
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE:
+      KAFKA_LOG_DIRS:
+      KAFKA_LOG_RETENTION_HOURS:
+      KAFKA_HEAP_OPTS:
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    deploy:
+      resources:
+        limits:
+          memory: ${KAFKA_MEMORY}
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
     restart: unless-stopped
 
   # Airflow 3: điều phối (LocalExecutor, Cosmos + dbt)
@@ -285,6 +321,7 @@ services:
     restart: unless-stopped
 
 volumes:
+  kafka-data:
   rustfs-data:
   postgres-data:
   airflow-logs:

@@ -7,9 +7,10 @@ import duckdb
 from airflow.sdk import Variable
 
 from src.elt.load import storage
-from src.elt.load.config import DQ_RESULTS_URI, INGESTION_AUDIT_URI, SOURCE_CHECKSUM_URI, new_batch_id, setup_logging
+from src.elt.load.config import DQ_RESULTS_URI, INGESTION_AUDIT_URI, SOURCE_CHECKSUM_URI, STREAM_AUDIT_URI, new_batch_id, setup_logging
 from src.elt.load.quality import LEVEL_ERROR, DataQualityReport, IngestionAudit, YearTotals, fetch_year_totals, reconcile_years, total_of
 from src.elt.transform.check_silver import SILVER_YEAR_TOTALS_SQL
+from src.etl.extract.gold import published_marker
 
 log = logging.getLogger("gold")
 
@@ -26,6 +27,7 @@ OPS_TABLES: dict[str, str] = {
     "ops_ingestion_audit": INGESTION_AUDIT_URI,
     "ops_dq_results": DQ_RESULTS_URI,
     "ops_source_checksum": SOURCE_CHECKSUM_URI,
+    "ops_stream_audit": STREAM_AUDIT_URI,
 }
 
 GOLD_YEAR_TOTALS_SQL: str = f"""
@@ -121,14 +123,23 @@ def run(batch_id: str) -> None:
 
 
 def publish_ops() -> None:
-    """Chép 3 bảng ops của lake vào schema gold (``ops_*``), để MIS chỉ cần đọc một file warehouse.duckdb."""
+    """Chép 4 bảng ops của lake vào schema gold (``ops_*``), để MIS chỉ cần đọc một file warehouse.duckdb.
+
+    Đây là bước ghi warehouse cuối của ``cc_elt`` và ``cc_stream``: đóng warehouse xong thì chạm file đánh dấu
+    ``<warehouse>.published``, để dashboard biết cả lượt đã ghi xong và tải lại một lần.
+    """
+    warehouse_path = Variable.get("warehouse_path")
     connection = storage.create_duckdb_connection()
-    connection.execute(f"ATTACH '{Variable.get('warehouse_path')}' AS {SILVER_DB}")
-    connection.execute(f"CREATE SCHEMA IF NOT EXISTS {SILVER_DB}.{GOLD_SCHEMA}")
-    for table_name, uri in OPS_TABLES.items():
-        connection.execute(f"CREATE OR REPLACE TABLE {SILVER_DB}.{GOLD_SCHEMA}.{table_name} AS SELECT * FROM delta_scan('{uri}')")
-        row_count = connection.sql(f"SELECT count(*) FROM {SILVER_DB}.{GOLD_SCHEMA}.{table_name}").fetchone()[0]
-        log.info("Đã chép %s: %s dòng", table_name, row_count)
+    try:
+        connection.execute(f"ATTACH '{warehouse_path}' AS {SILVER_DB}")
+        connection.execute(f"CREATE SCHEMA IF NOT EXISTS {SILVER_DB}.{GOLD_SCHEMA}")
+        for table_name, uri in OPS_TABLES.items():
+            connection.execute(f"CREATE OR REPLACE TABLE {SILVER_DB}.{GOLD_SCHEMA}.{table_name} AS SELECT * FROM delta_scan('{uri}')")
+            row_count = connection.sql(f"SELECT count(*) FROM {SILVER_DB}.{GOLD_SCHEMA}.{table_name}").fetchone()[0]
+            log.info("Đã chép %s: %s dòng", table_name, row_count)
+    finally:
+        connection.close()
+    published_marker(warehouse_path).touch()
 
 
 def main() -> None:

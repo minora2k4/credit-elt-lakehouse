@@ -4,6 +4,7 @@ import csv
 from pathlib import Path
 
 import duckdb
+import pyarrow as pa
 
 from src.elt.load.config import TRANSACTION_COLUMN_NAMES, TRANSACTION_COLUMNS
 from src.elt.load.quality import LEVEL_ERROR, DataQualityReport
@@ -31,6 +32,56 @@ def source_select_sql(path: Path) -> str:
     return f"SELECT {', '.join(select_parts)} FROM read_csv('{path}', header = true, all_varchar = true)"
 
 
+def row_conditions() -> dict[str, str]:
+    """Điều kiện SQL của một dòng sai theo 4 nhóm của T2 (thiếu giá trị, ngày giờ sai, Use Chip lạ, sai định dạng).
+
+    Returns:
+        Tên nhóm → điều kiện SQL (đúng khi dòng sai).
+    """
+    null_conditions = []
+    for column in REQUIRED_COLUMNS:
+        null_conditions.append(f'"{column}" IS NULL')
+    format_conditions = [f"NOT regexp_full_match(amount, '{AMOUNT_PATTERN}')", f"is_fraud NOT IN {FRAUD_VALUES}"]
+    for column in INTEGER_COLUMNS:
+        format_conditions.append(f"NOT regexp_full_match(\"{column}\", '{INTEGER_PATTERN}')")
+    return {
+        "thiếu giá trị bắt buộc": " OR ".join(null_conditions),
+        "ngày giờ sai": """try_strptime("year" || '-' || "month" || '-' || "day" || ' ' || "time", '%Y-%m-%d %H:%M') IS NULL""",
+        "Use Chip lạ": f"use_chip NOT IN {USE_CHIP_VALUES}",
+        "sai định dạng số / tiền / Is Fraud": " OR ".join(format_conditions),
+    }
+
+
+def row_problems(connection: duckdb.DuckDBPyConnection, records: list[dict]) -> list[str | None]:
+    """T1, T2 cho từng bản ghi giao dịch (dùng cho sự kiện Kafka của B3): đúng các cột của file nguồn, giá trị đúng định dạng như ``quality_sql``.
+
+    Args:
+        connection: Kết nối DuckDB.
+        records: Bản ghi giao dịch (``data`` của sự kiện), tên cột như file CSV; chuỗi rỗng là ô trống.
+
+    Returns:
+        Mỗi bản ghi một phần tử: None nếu đạt, hoặc lý do không đạt.
+    """
+    expected_columns = set(TRANSACTION_COLUMNS)
+    problems: list[str | None] = []
+    columns: dict[str, list] = {name: [] for name in TRANSACTION_COLUMN_NAMES.values()}
+    for record in records:
+        problems.append(None if set(record) == expected_columns else f"cột khác sources.yml: {sorted(set(record) ^ expected_columns)}")
+        for source_name, target_name in TRANSACTION_COLUMN_NAMES.items():
+            columns[target_name].append(record.get(source_name) or None)  # ô trống thành NULL như khi đọc CSV
+    columns["_row"] = list(range(len(records)))
+    batch = pa.table(columns, schema=pa.schema([*(pa.field(name, pa.string()) for name in TRANSACTION_COLUMN_NAMES.values()), pa.field("_row", pa.int64())]))
+    cases = " ".join(f"WHEN {condition} THEN '{reason}'" for reason, condition in row_conditions().items())
+    connection.register("_stream_transactions", batch)
+    try:
+        for row, reason in connection.sql(f"SELECT _row, CASE {cases} END FROM _stream_transactions").fetchall():
+            if problems[row] is None and reason is not None:
+                problems[row] = reason
+    finally:
+        connection.unregister("_stream_transactions")
+    return problems
+
+
 def quality_sql(relation: str) -> str:
     """SQL đếm dòng lỗi theo 4 nhóm: thiếu giá trị, ngày giờ sai, Use Chip lạ, sai định dạng số / tiền / Is Fraud.
 
@@ -40,20 +91,10 @@ def quality_sql(relation: str) -> str:
     Returns:
         SQL trả về 1 dòng gồm 4 số đếm theo thứ tự trên.
     """
-    null_conditions = []
-    for column in REQUIRED_COLUMNS:
-        null_conditions.append(f'"{column}" IS NULL')
-    format_conditions = [f"NOT regexp_full_match(amount, '{AMOUNT_PATTERN}')", f"is_fraud NOT IN {FRAUD_VALUES}"]
-    for column in INTEGER_COLUMNS:
-        format_conditions.append(f"NOT regexp_full_match(\"{column}\", '{INTEGER_PATTERN}')")
-    return f"""
-        SELECT
-            count_if({' OR '.join(null_conditions)}),
-            count_if(try_strptime("year" || '-' || "month" || '-' || "day" || ' ' || "time", '%Y-%m-%d %H:%M') IS NULL),
-            count_if(use_chip NOT IN {USE_CHIP_VALUES}),
-            count_if({' OR '.join(format_conditions)})
-        FROM {relation}
-    """
+    counts = []
+    for condition in row_conditions().values():
+        counts.append(f"count_if({condition})")
+    return f"SELECT {', '.join(counts)} FROM {relation}"
 
 
 def extract(path: Path, report: DataQualityReport) -> str:

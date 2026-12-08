@@ -1,8 +1,9 @@
 """Transform: đổi các hàng đọc từ gold thành JSON cho biểu đồ và báo cáo. Tỉ lệ luôn tính lại từ số đếm đã cộng, không lấy trung bình của tỉ lệ."""
 
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
-from src.etl.extract.gold import HIGH_DEBT_TO_INCOME, HIGH_UTILIZATION, to_json_value
+from src.etl.extract.gold import HIGH_DEBT_TO_INCOME, HIGH_UTILIZATION, REPORT_TIME_ZONE, STREAM_TOPICS, to_json_value
 
 AGE_ORDER: list[str] = ["18-24", "25-34", "35-44", "45-54", "55-64", "65+"]
 INCOME_ORDER: list[str] = ["<25K", "25-50K", "50-75K", "75-100K", "100K+"]
@@ -13,6 +14,7 @@ KPI_CARD_FIELDS: list[str] = ["gross_amount", "txn_cnt", "avg_ticket", "active_u
 # cột so sánh gold đã tính sẵn; các cột khác so với hàng kỳ trước / cùng kỳ năm trước trong chính chuỗi
 GOLD_CHANGE_FIELDS: list[str] = ["txn_cnt", "net_amount", "active_users"]
 TOP_RISK_CUSTOMERS: int = 50
+REPORT_ZONE: ZoneInfo = ZoneInfo(REPORT_TIME_ZONE)
 
 
 def clean(rows: list[dict]) -> list[dict]:
@@ -530,6 +532,39 @@ def reconciliation(steps: list[dict], rules: list[dict], yearly: list[dict], dim
         "totals": totals,
         "all_passed": all_passed,
     }
+
+
+def stream(status: list[dict], daily: list[dict], batches: list[dict], gold_version: float) -> dict:
+    """Báo cáo dữ liệu stream (B3): sự kiện mới nhất, độ trễ sự kiện → gold, message còn chờ, số thêm / sửa theo ngày và các lô gần nhất.
+
+    Args:
+        status: Kết quả câu ``stream_status``.
+        daily: Kết quả câu ``stream_daily``.
+        batches: Kết quả câu ``stream_batches``.
+        gold_version: Thời điểm file warehouse được ghi lần cuối (giây, epoch).
+
+    Returns:
+        ``status`` (kèm ``gold_updated_at``, ``latency_seconds``), ``daily`` (mỗi ngày một dòng, cột theo nguồn) và ``batches``.
+    """
+    summary = clean(status)[0] if status else {}
+    latency = None
+    # độ trễ chỉ có nghĩa khi gold đã dựng lại sau lô nạp cuối
+    if summary.get("last_event_epoch") is not None and gold_version >= summary["last_loaded_epoch"]:
+        latency = max(gold_version - summary["last_event_epoch"], 0.0)
+    summary["gold_updated_at"] = datetime.fromtimestamp(gold_version, REPORT_ZONE).strftime("%Y-%m-%d %H:%M:%S")
+    summary["latency_seconds"] = latency
+
+    days: dict[str, dict] = {}
+    for row in daily:
+        day = days.setdefault(row["day"], {"day": row["day"], "rejected": 0})
+        source = STREAM_TOPICS.get(row["topic"], row["topic"])
+        day[f"{source}_inserts"] = int(row["inserts"])
+        day[f"{source}_updates"] = int(row["updates"])
+        day["rejected"] += int(row["rejected"])
+    batch_rows = clean(batches)
+    for row in batch_rows:
+        row["source"] = STREAM_TOPICS.get(row["topic"], row["topic"])
+    return {"status": summary, "daily": list(days.values()), "batches": batch_rows}
 
 
 def credit_risk(groups: list[dict], customers: list[dict], as_of: list[dict]) -> dict:

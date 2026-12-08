@@ -43,7 +43,7 @@
 **Mục tiêu**
 - **B1:** gom 3 nguồn về **Centralized Data Lakehouse**, đảm bảo đủ, đúng, an toàn và chạy lặp được (idempotent: chạy lại vẫn cho cùng kết quả).
 - **B2:** ETL từ lakehouse sang **MIS**: MIS đọc các bảng gold (preload) bằng SQL để làm báo cáo định kỳ **ngày / tuần / tháng** và dashboard HTML/CSS/JS.
-- **B3:** nạp **dữ liệu thay đổi liên tục** từ **Kafka** (user, thẻ, giao dịch mới; user, thẻ sửa thông tin) vào chính lakehouse của B1, để dashboard MIS của B2 tự cập nhật **gần thời gian thực** (near real-time, độ trễ mục tiêu ≤ 2 phút) mà không phải chạy lại `cc_elt`.
+- **B3:** nạp **dữ liệu thay đổi liên tục** từ **Kafka** (user, thẻ, giao dịch mới; user, thẻ sửa thông tin) vào chính lakehouse của B1, để dashboard MIS của B2 tự cập nhật **gần thời gian thực** (near real-time, độ trễ mục tiêu ≤ 3 phút: chờ tối đa một lượt `cc_stream` đang chạy cộng thời gian một lượt, khoảng 1,5 phút) mà không phải chạy lại `cc_elt`.
 
 **Câu hỏi nghiệp vụ MIS phải trả lời**
 
@@ -71,27 +71,32 @@ B1 nạp lịch sử **một lần** (backfill); B3 nạp tiếp các thay đổ
 |---|---|---|---|---|---|
 | Giao dịch | `cc.transactions` | `user` + `card` (giữ thứ tự giao dịch của từng thẻ) | ✔ | ✘ | ✘ |
 | Thẻ | `cc.cards` | `user` + `card_index` | ✔ | ✔ hạn mức, ngày hết hạn, năm đổi PIN, chip, dark web | ✘ |
-| Chủ thẻ | `cc.users` | `user_id` | ✔ | ✔ thu nhập, nợ, FICO, địa chỉ, số thẻ | ✘ |
+| Chủ thẻ | `cc.users` | `user` (vị trí trong `sd254_users.json`) | ✔ | ✔ thu nhập, nợ, FICO, địa chỉ, số thẻ | ✘ |
 
 - Giao dịch đã ghi nhận thì **không sửa, không xoá**; điều chỉnh bằng một giao dịch hoàn tiền (số tiền âm), đúng như dữ liệu nguồn đang có.
 - Thẻ và chủ thẻ **không xoá cứng** để giữ lịch sử giao dịch đã gắn với chúng.
-- Nguồn không có ID chủ thẻ, nên user mới nhận `user_id` nối tiếp vị trí cuối của `sd254_users.json` (2000, 2001, …).
+- Nguồn không có ID chủ thẻ, nên user mới nhận `user` nối tiếp vị trí cuối của `sd254_users.json` (2000, 2001, …).
 
-**Định dạng message**: value là JSON `{op, event_ts, data}`; `op` là `c` (thêm) hoặc `u` (sửa); `data` là **bản ghi đầy đủ** sau thay đổi, giữ đúng tên cột và định dạng của file nguồn (ví dụ `Amount = "$134.09"`, có PAN và CVV), để dùng lại phần đọc, kiểm tra và che dữ liệu của B1.
+**Định dạng message**: key Kafka là các giá trị khoá nối bằng `|` (ví dụ `0|3`); value là JSON `{op, event_ts, key, data}`; `op` là `c` (thêm) hoặc `u` (sửa); `event_ts` là thời điểm phát sinh (ISO 8601, có múi giờ); `data` là **bản ghi đầy đủ** sau thay đổi, giữ đúng tên cột và định dạng của file nguồn (ví dụ `Amount = "$134.09"`, có PAN và CVV), để dùng lại phần kiểm tra và che dữ liệu của B1.
 
-**Kiến trúc B1 + B3** (thiết kế)
+```json
+{"op": "u", "event_ts": "2026-12-09T03:15:00+00:00", "key": {"User": "0", "CARD INDEX": "0"},
+ "data": {"User": "0", "CARD INDEX": "0", "Card Brand": "Visa", "Credit Limit": "$40000", "...": "..."}}
+```
+
+**Kiến trúc B1 + B3**
 
 ![Kiến trúc B1 + B3](docs/diagrams/stream_architecture.svg)
 
-**Dataflow Stream → Lakehouse** (thiết kế)
+**Dataflow Stream → Lakehouse**
 
 ![DFD Stream to Lakehouse](docs/diagrams/dfd_stream.svg)
 
-**DAG `cc_stream`** (thiết kế)
+**DAG `cc_stream`**
 
 ![DAG cc_stream](docs/diagrams/dags_stream.svg)
 
-**Schema message và bảng thay đổi** (thiết kế)
+**Schema message và bảng thay đổi**
 
 ![Schema stream](docs/diagrams/schema_stream.svg)
 
@@ -100,29 +105,30 @@ B1 nạp lịch sử **một lần** (backfill); B3 nạp tiếp các thay đổ
 | Nguyên tắc | Cách làm |
 |---|---|
 | Bảo mật như B1 (mục 2) | CVV bỏ trong bộ nhớ, PAN → `pan_token`, PII mã hoá sang bucket `pii`; dữ liệu nhạy cảm chỉ nằm ở Kafka (vai trò nguồn, như `data/`), không xuống lake |
-| Chạy lặp được | Bảng `*_changes` upsert theo `topic / partition / offset`; offset chỉ commit sau khi ghi Delta thành công, đọc lại message không sinh dòng trùng |
+| Chạy lặp được | Bảng `*_changes` chỉ thêm dòng có `topic / partition / offset` chưa có (MERGE không cập nhật); offset chỉ commit sau khi ghi Delta, dead letter và nhật ký lô; lỗi giữa chừng thì lượt sau đọc lại, offset đã ghi tính là đã nạp, không sinh dòng trùng |
 | Message lỗi không chặn luồng | Message sai định dạng hoặc sai khoá (sửa bản ghi chưa có, thẻ của user chưa có…) chuyển sang topic `cc.dead_letter` và ghi số lượng vào `ops/stream_audit`; không ghi xuống lake vì message thô còn PAN, CVV, PII |
-| Thứ tự nạp | users → cards → transactions trong cùng một lượt, để thẻ mới thấy được user mới, giao dịch mới thấy được thẻ mới |
+| Thứ tự nạp | users → cards → transactions trong cùng một lượt, để thẻ mới thấy được user mới, giao dịch mới thấy được thẻ mới. Kafka không giữ thứ tự giữa các topic: thẻ, giao dịch đến trước bản ghi cha được giữ lại chờ tối đa 2 phút (`parent_grace_minutes`) rồi mới chuyển dead letter |
 | Đối soát | Rule đối soát giữa các tầng (`SR1`, `GR1`, `GR2`) tính cả bảng gốc và `*_changes` |
-| Không ghi đồng thời | `cc_stream` chạy một lần tại một lúc, dùng chung pool `duckdb_warehouse`, bỏ qua lượt chạy khi `cc_elt` đang chạy |
-| Giữ giá trị hiện tại | Chủ thẻ và thẻ theo SCD1: silver chỉ giữ bản mới nhất, gold phản ánh thông tin sau khi sửa |
-| Kiểm tra chất lượng | Thêm rule DQ cho dữ liệu stream (định dạng, key hợp lệ, sửa bản ghi chưa tồn tại…), ghi vào [tests/RULES.md](tests/RULES.md) |
-| Gần thời gian thực | Airflow chạy theo lô nhỏ nên dashboard đổi sau 1–2 phút, không tức thì; thời gian thực thật cần bộ xử lý stream (Flink, Spark Streaming) và kho cho phép nhiều tiến trình ghi, DuckDB không đáp ứng |
+| Không ghi đồng thời | `cc_stream` chạy một lần tại một lúc, dùng chung pool `duckdb_warehouse`, bỏ qua lượt chạy khi `cc_elt` hoặc `cc_maintenance` đang chạy; `cc_elt`, `cc_maintenance` chờ lượt `cc_stream` đang chạy xong rồi mới ghi lake |
+| Giữ giá trị hiện tại | Chủ thẻ và thẻ theo SCD1: silver lấy bản có offset lớn nhất của mỗi khoá trong bảng gốc ∪ `*_changes` (macro `latest_with_changes`), gold phản ánh thông tin sau khi sửa |
+| Không quét lại 24 triệu dòng | `fct_transactions` là model incremental: `cc_stream` chỉ thêm giao dịch Kafka mới (`txn_key` = md5 của topic, partition, offset), `cc_elt` dựng lại toàn bộ (`--full-refresh`). `dim_user`, `dim_card` nhỏ nên dựng lại cả bảng; gold dựng lại bằng một lệnh `dbt run` |
+| Kiểm tra chất lượng | 4 rule cho stream: K1 định dạng, K2 khoá (warn, message lỗi đã sang dead letter), K3 bảo mật, KR1 đối soát Kafka → bronze (error); phần bản ghi kiểm bằng chính rule của B1 (U1, C1–C4, T1–T2). Xem [tests/RULES.md](tests/RULES.md) |
+| Gần thời gian thực | `cc_stream` chạy mỗi phút; dashboard hỏi `/api/version` theo chu kỳ chọn ở đầu trang (5 giây, 10 giây (mặc định), 30 giây, 1 phút hoặc tắt; lưu trong trình duyệt) và tự tải lại trang đang xem một lần khi `publish_ops` (bước ghi cuối của lượt) chạm file đánh dấu `warehouse.duckdb.published`, không tải lại giữa chừng lúc mới dựng xong silver; số liệu đổi sau khoảng 2–3 phút, không tức thì. Thời gian thực thật cần bộ xử lý stream (Flink, Spark Streaming) và kho cho phép nhiều tiến trình ghi, DuckDB không đáp ứng |
 
 **Câu hỏi nghiệp vụ thêm**
 
 | # | Câu hỏi | Bảng gold |
 |---|---|---|
-| Q12 | Mỗi ngày có bao nhiêu user, thẻ, giao dịch mới; bao nhiêu user, thẻ sửa thông tin? | `ops_stream_audit` (bản sao của `lake/ops` trong gold; cột `inserts_written`, `updates_written` theo topic) |
+| Q12 | Mỗi ngày có bao nhiêu user, thẻ, giao dịch mới; bao nhiêu user, thẻ sửa thông tin? | `ops_stream_audit` (bản sao của `lake/ops/stream_audit` trong gold; cột `inserts_written`, `updates_written` theo topic) |
 | Q13 | Dữ liệu trên dashboard mới đến lúc nào: sự kiện cuối cùng vào gold lúc mấy giờ, độ trễ Kafka → gold, còn bao nhiêu message chưa xử lý? | `ops_stream_audit` |
 | Q14 | Sau khi user, thẻ sửa thông tin (thu nhập, FICO, hạn mức), phân khúc và rủi ro tín dụng thay đổi ra sao? | `customer_360`, `card_portfolio` |
 
 Q1–Q11 giữ nguyên câu hỏi, số liệu tự cập nhật theo dữ liệu mới.
 
-**Còn cần chốt**
+**Đã chốt**
 
-- Ngày của giao dịch mới: dữ liệu lịch sử dừng ở 02/2020; dùng ngày thật lúc phát sinh sự kiện sẽ tạo khoảng trống 2020 → nay trên biểu đồ xu hướng, nối tiếp sau ngày cuối thì liền mạch nhưng không phải ngày thật.
-- SCD1 hay SCD2 cho chủ thẻ, thẻ: SCD2 giữ được lịch sử thay đổi (ví dụ thu nhập trước và sau), đổi lại silver, gold phức tạp hơn.
+- Ngày của giao dịch mới: producer mặc định ghi vào **ngày dữ liệu cuối** (02/2020) để biểu đồ xu hướng liền mạch; chọn ngày khác bằng `--date`. `event_ts` vẫn là giờ thật lúc phát sinh, dùng để đo độ trễ.
+- **SCD1** cho chủ thẻ, thẻ: đủ cho câu hỏi Q14 (phân khúc sau khi sửa); lịch sử thay đổi vẫn còn nguyên trong `*_changes` nếu sau này cần SCD2.
 
 ## 6. Workflow:
 ### Taskflow:
@@ -151,11 +157,13 @@ Q1–Q11 giữ nguyên câu hỏi, số liệu tự cập nhật theo dữ liệ
 |---|---|---|
 | `cc_elt` | chạy tay | 26 task: kiểm tra điều kiện → nạp 3 nguồn → đối soát → dbt silver → test → kiểm tra silver → dbt gold → kiểm tra gold → chép nhật ký vào gold. Khoảng 7 phút (ước tính) |
 | `cc_source_guard` | Thứ Hai 01:00 | 2 task: so MD5 file nguồn với lần nạp thành công gần nhất; không đổi thì dừng, đổi thì kích hoạt `cc_elt`. Khoảng 11 giây |
-| `cc_maintenance` | ngày 1 hằng tháng 03:00 | 3 task: gom file nhỏ của 7 bảng Delta, xoá file cũ hơn 7 ngày không còn dùng, xoá log Airflow cũ hơn 30 ngày. Bỏ qua phần lake nếu `cc_elt` đang chạy. Khoảng 10 giây |
+| `cc_maintenance` | ngày 1 hằng tháng 03:00 | 3 task: gom file nhỏ của 12 bảng Delta, xoá file cũ hơn 7 ngày không còn dùng, xoá log Airflow cũ hơn 30 ngày. Bỏ qua phần lake nếu `cc_elt` đang chạy, chờ lượt `cc_stream` đang chạy xong. Khoảng 10 giây |
+| `cc_stream` | mỗi phút | 14 task (B3): nạp sự kiện Kafka users → cards → transactions vào `*_changes`; không có thay đổi mới thì dừng (khoảng 30 giây); có thì đối soát KR1 → dbt silver (fct incremental) → test → kiểm tra silver → dbt gold → kiểm tra gold → chép nhật ký vào gold. Khoảng 2 phút |
 
 - DuckDB chỉ cho một tiến trình ghi, nên mọi task dbt dùng chung một pool Airflow 1 chỗ.
-- Mỗi tầng có rule kiểm tra chất lượng (22 rule: 11 bronze, 8 silver, 3 gold); rule mức `error` không đạt thì DAG dừng. Danh sách đầy đủ: [tests/RULES.md](tests/RULES.md).
-- Delta trên RustFS không có khoá ghi, nên các task ghi lake chạy lần lượt và DAG chỉ chạy một lần tại một lúc.
+- Mỗi tầng có rule kiểm tra chất lượng (26 rule: 11 bronze, 8 silver, 3 gold, 4 stream); rule mức `error` không đạt thì DAG dừng. Danh sách đầy đủ: [tests/RULES.md](tests/RULES.md).
+- Delta trên RustFS không có khoá ghi, nên các task ghi lake chạy lần lượt, mỗi DAG chỉ chạy một lần tại một lúc, và các DAG cùng ghi lake (`cc_elt`, `cc_stream`, `cc_maintenance`) không chạy chồng lên nhau.
+- `cc_stream` gọi dbt bằng một lệnh cho cả tầng (BashOperator) thay vì mỗi model một task Cosmos như `cc_elt`, để lượt chạy ngắn.
 
 ## 8. Tools
 
@@ -165,6 +173,7 @@ Q1–Q11 giữ nguyên câu hỏi, số liệu tự cập nhật theo dữ liệ
 | Lưu bronze | Delta Lake (delta-rs) trên RustFS (S3 tương thích) |
 | Biến đổi silver, gold | dbt-core + dbt-duckdb |
 | Điều phối | Airflow 3 + Astronomer Cosmos (mỗi model dbt là một task) |
+| Sự kiện thay đổi (B3) | Apache Kafka 4 (KRaft, một node) + confluent-kafka; producer giả lập `src/stream/produce.py` |
 | Báo cáo | FastAPI + ECharts, Superset |
 | Hạ tầng | Docker Compose; Postgres chỉ lưu metadata của Airflow và Superset |
 
@@ -179,11 +188,12 @@ DE-exercise/
 ├── README.md
 ├── requirements.txt                    
 ├── configs/
-│   └── sources.yml                     # mô tả 3 nguồn
+│   └── sources.yml                     # mô tả 3 nguồn, topic Kafka của B3
 ├── dags/
 │   ├── cc_elt.py                       # DAG ELT chính: nguồn → bronze → silver → gold
 │   ├── cc_source_guard.py              # DAG kiểm tra file nguồn đổi thì chạy lại cc_elt
-│   └── cc_maintenance.py               # DAG bảo trì: gom file nhỏ, dọn file cũ của Delta, xoá log cũ
+│   ├── cc_maintenance.py               # DAG bảo trì: gom file nhỏ, dọn file cũ của Delta, xoá log cũ
+│   └── cc_stream.py                    # DAG B3 mỗi phút: Kafka → *_changes → silver → gold
 ├── data/                               
 │   ├── credit_card_transactions-ibm_v2.csv
 │   ├── sd254_cards.csv
@@ -222,7 +232,11 @@ DE-exercise/
 │       ├── schema_source.drawio, .svg      
 │       ├── schema_silver.drawio, .svg     
 │       ├── schema_gold.drawio, .svg      
-│       └── taskflow.drawio, .svg          
+│       ├── taskflow.drawio, .svg          
+│       ├── stream_architecture.drawio, .svg  # B3: kiến trúc B1 + B3
+│       ├── dfd_stream.drawio, .svg         # B3: Kafka → lakehouse
+│       ├── dags_stream.drawio, .svg        # B3: DAG cc_stream
+│       └── schema_stream.drawio, .svg      # B3: message, bảng *_changes, stream_audit
 ├── src/
 │   ├── __init__.py
 │   ├── main.ipynb                      # notebook EDA, check data
@@ -244,12 +258,13 @@ DE-exercise/
 │   │       ├── macros/
 │   │       │   ├── generate_schema_name.sql  # giữ đúng tên schema silver, gold
 │   │       │   ├── transform_helpers.sql     # đổi tiền, chia band tuổi / thu nhập / FICO
-│   │       │   └── gold_helpers.sql          # chỉ số KPI dùng chung, % thay đổi, địa điểm, đầu tháng
+│   │       │   ├── gold_helpers.sql          # chỉ số KPI dùng chung, % thay đổi, địa điểm, đầu tháng
+│   │       │   └── stream_helpers.sql        # B3: bản mới nhất của bảng gốc ∪ *_changes (SCD1)
 │   │       ├── seeds/
 │   │       │   └── dim_mcc.csv         # 109 mã ngành hàng và 12 nhóm
 │   │       └── models/
 │   │           ├── silver/
-│   │           │   ├── _sources.yml    # khai báo 3 bảng bronze
+│   │           │   ├── _sources.yml    # khai báo 3 bảng bronze và 3 bảng *_changes
 │   │           │   ├── _silver.yml     # test đơn giản của silver
 │   │           │   ├── fct_transactions.sql
 │   │           │   ├── dim_card.sql
@@ -266,6 +281,11 @@ DE-exercise/
 │   │               ├── fraud_hour_dow.sql
 │   │               ├── error_decline_monthly.sql
 │   │               └── geo_spend_monthly.sql
+│   ├── stream/                         # B3: sự kiện thay đổi từ Kafka
+│   │   ├── broker.py                   # topic, producer, consumer đọc một lô rồi commit thủ công
+│   │   ├── events.py                   # định dạng message, kiểm tra vỏ message và khoá tham chiếu
+│   │   ├── consume.py                  # nạp lô vào *_changes, dead letter, nhật ký lô, KR1
+│   │   └── produce.py                  # producer giả lập core banking (CLI)
 │   └── etl/                          
 │       ├── extract/
 │       │   └── gold.py                 # câu SQL cố định đọc gold (chỉ đọc), cache theo thời điểm sửa file
@@ -279,7 +299,8 @@ DE-exercise/
 │   │   ├── test_extract.py             # đọc nguồn, che dữ liệu, rule định dạng
 │   │   ├── test_load.py                # ghi lại an toàn, upsert nhật ký, bảo trì Delta, dọn log
 │   │   ├── test_transform.py           # check_silver, check_gold
-│   │   ├── test_dags.py                # cc_source_guard, cc_maintenance
+│   │   ├── test_dags.py                # cc_source_guard, cc_maintenance, cc_stream
+│   │   ├── test_stream.py              # B3: message, K1/K2, ghi chỉ thêm, nạp lô, đọc lại sau lỗi
 │   │   └── test_etl.py                 # SQL API, báo cáo, cache
 │   └── dbt/silver/                     # test SQL của dbt, tên file bắt đầu bằng mã rule
 │       ├── su1_user.sql
@@ -291,7 +312,7 @@ DE-exercise/
 └── mis-ui/                             # dashboard (file tĩnh, do src/etl/load/app.py phục vụ)
     ├── index.html                      # 5 trang: tổng quan chi tiêu, khách hàng, thẻ, rủi ro & tuân thủ, báo cáo
     ├── style.css
-    └── app.js                          # gọi API, vẽ biểu đồ ECharts
+    └── app.js                          # gọi API, vẽ biểu đồ ECharts, tự tải lại khi gold đổi
 ```
 
 ## 10. Quick Start:
@@ -326,6 +347,26 @@ AIRFLOW_DAG_PROCESSOR_MEMORY=
 AIRFLOW_TRIGGERER_MEMORY=
 SUPERSET_MEMORY=
 MIS_MEMORY=
+KAFKA_IMAGE=
+KAFKA_MEMORY=
+
+# Kafka (B3): một node KRaft vừa là broker vừa là controller
+KAFKA_NODE_ID=
+KAFKA_PROCESS_ROLES=
+KAFKA_LISTENERS=
+KAFKA_ADVERTISED_LISTENERS=
+KAFKA_CONTROLLER_LISTENER_NAMES=
+KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=
+KAFKA_CONTROLLER_QUORUM_VOTERS=
+KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=
+KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=
+KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=
+KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=
+KAFKA_AUTO_CREATE_TOPICS_ENABLE=
+KAFKA_LOG_DIRS=
+KAFKA_LOG_RETENTION_HOURS=
+KAFKA_HEAP_OPTS=
+KAFKA_BOOTSTRAP_SERVERS=
 
 # RustFS: tài khoản quản trị và hai khoá truy cập bucket lake, pii
 RUSTFS_ACCESS_KEY=
@@ -433,6 +474,33 @@ docker compose -f docker/docker-compose.yml exec airflow-scheduler airflow dags 
 docker compose -f docker/docker-compose.yml exec airflow-scheduler airflow dags unpause cc_maintenance
 ```
 
+### Bật luồng stream (B3):
+
+Chạy `cc_elt` thành công một lần trước (để có bảng gốc và bảng `*_changes` rỗng), rồi bật `cc_stream`:
+
+```bash
+docker compose -f docker/docker-compose.yml exec airflow-scheduler airflow dags unpause cc_stream
+```
+
+Gửi sự kiện bằng producer giả lập (chạy trong container scheduler, xem mọi lệnh bằng `-h`):
+
+```bash
+docker compose -f docker/docker-compose.yml exec airflow-scheduler python -m src.stream.produce demo
+```
+
+| Lệnh | Việc |
+|---|---|
+| `demo [--count 20]` | Kịch bản demo: user mới + thẻ mới + 20 giao dịch (và 1 giao dịch gian lận $2,500), user 0 tăng thu nhập lên $120,000, thẻ 0-0 tăng hạn mức lên $40,000 |
+| `new-user [--income --fico --state …]` | Thêm user mới |
+| `update-user --user N [--income --debt --fico --address …]` | Sửa thông tin user |
+| `new-card --user N [--brand --type --limit]` | Thêm thẻ cho user (kèm sửa số thẻ của user) |
+| `update-card --user N --card M [--limit --pin-year --dark-web …]` | Sửa thông tin thẻ |
+| `txn --user N --card M [--count --amount --channel --fraud --date]` | Thêm giao dịch (mặc định vào ngày dữ liệu cuối) |
+| `bad` | Gửi 2 message lỗi để thấy dead letter |
+| `peek [--topic cc.dead_letter]` | Xem message cuối của một topic (che số thẻ, CVV) |
+
+Khoảng 2–3 phút sau, dashboard tự tải lại (ô "Dữ liệu mới lúc …" ở đầu trang chuyển xanh). Chu kỳ dashboard kiểm tra dữ liệu mới chọn ở ô "Cập nhật mỗi … giây" cạnh đó; dữ liệu chỉ được tải lại khi gold thật sự đổi. Trạng thái các lô nạp, độ trễ và message lỗi ở trang **Báo cáo → Báo cáo dữ liệu stream**; lag của consumer group: `python -m src.stream.consume status`.
+
 Dashboard MIS có 5 trang. Chọn khoảng ngày (Từ – Đến) ở đầu trang cho mọi biểu đồ có thời gian; biểu đồ xếp hạng có ô chọn top N; di chuột vào ô số liệu, tiêu đề biểu đồ hay tiêu đề cột để xem định nghĩa; mọi biểu đồ có tên trục ngang và trục dọc.
 
 | Trang | Nội dung |
@@ -441,7 +509,7 @@ Dashboard MIS có 5 trang. Chọn khoảng ngày (Từ – Đến) ở đầu tr
 | Khách hàng | Chi tiêu 12 tháng và nợ / thu nhập theo nhóm tuổi, thu nhập, top N bang; hạn mức theo thu nhập; RFM; ma trận giữ chân khách (cohort) |
 | Thẻ | Số thẻ, hạn mức, tỉ trọng thẻ có chip, mức dùng hạn mức; thị phần tổ chức thẻ và loại thẻ; bảng từng dòng thẻ |
 | Rủi ro & tuân thủ | Tỉ lệ lỗi, tỉ lệ gian lận, thẻ không chip, thẻ hết hạn vẫn giao dịch, thẻ chưa đổi PIN ≥ 10 năm; Pareto nguyên nhân lỗi; lỗi theo loại × phương thức; tỉ lệ lỗi và gian lận theo phương thức, theo tháng; gian lận theo thứ × giờ, top N ngành, top N bang |
-| Báo cáo | Báo cáo đối soát dữ liệu (nguồn → bronze → silver → gold) và báo cáo phân khúc rủi ro tín dụng; tải Excel hoặc in / lưu PDF |
+| Báo cáo | Báo cáo dữ liệu stream (sự kiện Kafka theo ngày, lô nạp, độ trễ, dead letter), báo cáo đối soát dữ liệu (nguồn → bronze → silver → gold) và báo cáo phân khúc rủi ro tín dụng; tải Excel hoặc in / lưu PDF |
 
 ### Unit test:
 

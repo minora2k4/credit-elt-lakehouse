@@ -8,8 +8,12 @@ from pathlib import Path
 import duckdb
 
 WAREHOUSE_PATH: str = os.environ.get("WAREHOUSE_PATH", "/opt/warehouse/warehouse.duckdb")
+PUBLISHED_SUFFIX = ".published"
 PERIOD_TABLES: dict[str, str] = {"daily": "kpi_daily", "weekly": "kpi_weekly", "monthly": "kpi_monthly"}
 PERIOD_CHANGE_SUFFIX: dict[str, str] = {"daily": "dod", "weekly": "wow", "monthly": "mom"}
+
+# Tên topic Kafka của B3 trong nhật ký stream → nguồn
+STREAM_TOPICS: dict[str, str] = {"cc.users": "users", "cc.cards": "cards", "cc.transactions": "transactions"}
 
 # Ngưỡng của báo cáo rủi ro tín dụng: nợ hơn 2 lần thu nhập năm, chi tiêu trung bình tháng hơn 80% tổng hạn mức
 HIGH_DEBT_TO_INCOME: float = 2.0
@@ -192,6 +196,32 @@ QUERIES: dict[str, str] = {
     "reconcile_dimensions": """
         SELECT (SELECT count(*) FROM gold.customer_360) AS customer_cnt, (SELECT sum(card_cnt) FROM gold.card_portfolio) AS card_cnt
     """,
+    # Báo cáo dữ liệu stream (B3): nhật ký các lô nạp từ Kafka (lake/ops/stream_audit chép vào gold)
+    # thời điểm trả về dạng epoch (giây) và chuỗi giờ Việt Nam: MIS không cần pytz để đọc TIMESTAMPTZ
+    "stream_status": f"""
+        SELECT epoch(max(max_event_ts)) AS last_event_epoch, epoch(max(ended_at)) AS last_loaded_epoch,
+               strftime(timezone('{REPORT_TIME_ZONE}', max(max_event_ts)), '%Y-%m-%d %H:%M:%S') AS last_event_ts,
+               strftime(timezone('{REPORT_TIME_ZONE}', max(ended_at)), '%Y-%m-%d %H:%M:%S') AS last_loaded_at,
+               count(DISTINCT batch_id) AS batch_cnt,
+               sum(events_written) AS written_cnt, sum(events_rejected) AS rejected_cnt,
+               (SELECT count(*) FROM gold.ops_stream_audit WHERE status <> 'success') AS failed_cnt,
+               (SELECT sum(lag_after) FROM (
+                    SELECT lag_after FROM gold.ops_stream_audit
+                    QUALIFY row_number() OVER (PARTITION BY topic, "partition" ORDER BY ended_at DESC) = 1
+                )) AS lag_cnt
+        FROM gold.ops_stream_audit WHERE status = 'success'
+    """,
+    "stream_daily": f"""
+        SELECT strftime(timezone('{REPORT_TIME_ZONE}', ended_at), '%Y-%m-%d') AS day, topic,
+               sum(inserts_written) AS inserts, sum(updates_written) AS updates, sum(events_rejected) AS rejected
+        FROM gold.ops_stream_audit WHERE status = 'success'
+        GROUP BY 1, 2 ORDER BY 1 DESC, 2
+    """,
+    "stream_batches": f"""
+        SELECT batch_id, topic, "partition", offset_from, offset_to, events_read, inserts_written, updates_written, events_rejected,
+               lag_after, status, error_msg, strftime(timezone('{REPORT_TIME_ZONE}', ended_at), '%Y-%m-%d %H:%M:%S') AS ended_at
+        FROM gold.ops_stream_audit ORDER BY ended_at DESC, topic, "partition" LIMIT 15
+    """,
     # Báo cáo rủi ro tín dụng: theo nhóm thu nhập × FICO, và danh sách khách vượt ngưỡng
     "risk_groups": f"""
         SELECT income_band, fico_band, count(*) AS customer_cnt, count_if(high_dti) AS high_dti_cnt,
@@ -242,6 +272,44 @@ def run_sql(sql: str, parameters: dict | None = None) -> list[dict]:
         connection.close()
 
 
+def data_version() -> float:
+    """Thời điểm sửa file warehouse (giây, epoch): đổi khi dbt hoặc publish_ops ghi xong. Không mở file nên không giữ khoá.
+
+    Returns:
+        mtime của file warehouse.
+    """
+    return Path(WAREHOUSE_PATH).stat().st_mtime
+
+
+def published_marker(warehouse_path: str) -> Path:
+    """File đánh dấu gold đã ghi xong cả lượt: ``publish_ops`` (bước ghi cuối của ``cc_elt``, ``cc_stream``) chạm file này sau khi đóng warehouse.
+
+    Args:
+        warehouse_path: Đường dẫn file warehouse.duckdb.
+
+    Returns:
+        Đường dẫn ``<warehouse>.published``.
+    """
+    return Path(warehouse_path + PUBLISHED_SUFFIX)
+
+
+def published_version() -> tuple[float, bool]:
+    """Phiên bản gold mà dashboard theo dõi, và warehouse có đang được dựng lại không. Không mở file nên không giữ khoá.
+
+    File warehouse đổi nhiều lần trong một lượt (silver, rồi gold, rồi ops); file đánh dấu chỉ đổi một lần khi cả lượt
+    ghi xong, nên dashboard chỉ tải lại một lần, với số liệu gold mới. Chưa có file đánh dấu thì lấy mtime file warehouse.
+
+    Returns:
+        (mtime file đánh dấu, giây epoch; True nếu warehouse được ghi sau lần đánh dấu cuối, tức dbt đang dựng lại).
+    """
+    warehouse_time = data_version()
+    try:
+        marker_time = published_marker(WAREHOUSE_PATH).stat().st_mtime
+    except FileNotFoundError:
+        return warehouse_time, False
+    return marker_time, warehouse_time > marker_time
+
+
 def query(name: str, sql: str, parameters: dict | None = None) -> list[dict]:
     """Kết quả của một câu SQL; file chưa đổi từ lần trước thì trả kết quả đã cache, không mở file.
 
@@ -256,7 +324,7 @@ def query(name: str, sql: str, parameters: dict | None = None) -> list[dict]:
     Raises:
         DataUpdatingError: Khi file đang bị ghi và chưa có kết quả cũ trong cache.
     """
-    modified_time = Path(WAREHOUSE_PATH).stat().st_mtime
+    modified_time = data_version()
     key = (name, tuple(sorted((parameters or {}).items())))
     cached = CACHE.get(key)
     if cached is not None and cached[0] == modified_time:

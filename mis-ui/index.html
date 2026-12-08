@@ -39,6 +39,16 @@
           <button type="submit" class="button small">Áp dụng</button>
           <button type="button" class="button ghost small" id="date-reset">Toàn bộ</button>
         </form>
+        <span class="pill live" id="live-pill" data-icon="zap" data-help="Lúc tầng gold được ghi lần cuối (giờ Việt Nam). DAG cc_stream nạp sự kiện Kafka mỗi phút; dashboard hỏi máy chủ theo chu kỳ chọn ở ô bên cạnh. Ô chuyển vàng khi dbt đang dựng lại silver, gold; ghi xong cả lượt thì trang đang xem tự tải lại một lần và ô chuyển xanh, không cần bấm F5."><span id="live-text">Đang kiểm tra dữ liệu…</span></span>
+        <label class="select-pill" id="refresh-control" data-icon="refresh" data-help="Chu kỳ dashboard hỏi máy chủ xem tầng gold có đổi không; chỉ tải lại dữ liệu khi gold thật sự đổi. Chọn “Tắt tự cập nhật” thì số liệu đứng yên tới khi bấm F5. Lựa chọn được lưu trong trình duyệt này.">
+          <select id="refresh-interval" aria-label="Chu kỳ tự cập nhật">
+            <option value="5">Cập nhật mỗi 5 giây</option>
+            <option value="10" selected>Cập nhật mỗi 10 giây</option>
+            <option value="30">Cập nhật mỗi 30 giây</option>
+            <option value="60">Cập nhật mỗi 1 phút</option>
+            <option value="0">Tắt tự cập nhật</option>
+          </select>
+        </label>
         <span class="pill" id="snapshot-pill" data-icon="calendar" hidden><span id="as-of">Đang tải…</span></span>
         <label class="select-pill" id="period-control" data-help="Độ dài một kỳ của các ô số liệu: tháng, tuần (tuần ISO, bắt đầu Thứ Hai) hoặc ngày. Ô số liệu lấy kỳ trọn vẹn gần nhất trong khoảng ngày đã chọn.">
           <select id="period" aria-label="Kỳ báo cáo">
@@ -235,6 +245,23 @@
 
     <!-- Báo cáo định kỳ: xem trên trang, tải Excel, in / lưu PDF -->
     <section id="reports" class="page">
+      <article class="panel report" id="report-stream">
+        <div class="panel-head">
+          <div>
+            <h2 data-help="Dữ liệu thay đổi liên tục (B3): sự kiện thêm user, thẻ, giao dịch và sửa user, thẻ đến từ Kafka. DAG cc_stream nạp mỗi phút vào bronze rồi dựng lại silver, gold. Message sai định dạng hoặc sai khoá chuyển sang topic cc.dead_letter, không vào lake.">Báo cáo dữ liệu stream (Kafka)</h2>
+          </div>
+          <div class="report-actions">
+            <button class="button ghost" data-print="report-stream" data-icon="printer">In / lưu PDF</button>
+          </div>
+        </div>
+        <div id="stream-status" class="report-status"></div>
+        <div id="stream-cards" class="kpis compact"></div>
+        <h3>Thêm và sửa theo ngày</h3>
+        <div class="table-wrap scroll"><table id="stream-daily"></table></div>
+        <h3>Các lô nạp gần nhất</h3>
+        <div class="table-wrap scroll"><table id="stream-batches"></table></div>
+      </article>
+
       <article class="panel report" id="report-reconciliation">
         <div class="panel-head">
           <div>

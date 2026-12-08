@@ -64,7 +64,7 @@ def source_path(source_name: str) -> Path:
     """Đường dẫn tuyệt đối của file nguồn local.
 
     Args:
-        source_name: Tên nguồn trong sources.yml (``users`` hoặc ``cards``).
+        source_name: Tên nguồn trong sources.yml (``users``, ``cards`` hoặc ``transactions``).
 
     Returns:
         Đường dẫn file trong repo.
@@ -235,6 +235,55 @@ TRANSACTION_COLUMNS: list[str] = SOURCES["transactions"]["columns"]
 TRANSACTION_COLUMN_NAMES: dict[str, str] = build_column_names(TRANSACTION_COLUMNS)
 TRANSACTIONS_SCHEMA: pa.Schema = pa.schema([*build_string_fields(TRANSACTION_COLUMNS), *METADATA_FIELDS])
 
+# ---------- B3: bảng thay đổi từ Kafka (*_changes) và nhật ký lô ----------
+# Cùng cột với bảng bronze gốc (đã che dữ liệu như B1), thay 3 cột metadata của lần nạp file bằng vị trí message trong Kafka và loại thay đổi
+
+STREAM: dict = SOURCES["stream"]
+CHANGE_KEYS: list[str] = ["_kafka_topic", "_kafka_partition", "_kafka_offset"]  # khoá chính: đọc lại message không sinh dòng trùng
+KAFKA_METADATA_FIELDS: list[pa.Field] = [
+    pa.field("_kafka_topic", pa.string()),
+    pa.field("_kafka_partition", pa.int32()),
+    pa.field("_kafka_offset", pa.int64()),
+    pa.field("_op", pa.string()),
+    pa.field("_event_ts", TIMESTAMP_TYPE),
+    pa.field("_batch_id", pa.string()),
+    pa.field("_ingested_at", TIMESTAMP_TYPE),
+]
+
+USERS_CHANGES_SCHEMA: pa.Schema = pa.schema([
+    pa.field(USER_POSITION_COLUMN, pa.int64()),
+    *build_string_fields(USERS_PUBLIC_FIELDS),
+    *KAFKA_METADATA_FIELDS,
+])
+
+USERS_PII_CHANGES_SCHEMA: pa.Schema = pa.schema([
+    pa.field(USER_POSITION_COLUMN, pa.int64()),
+    *build_string_fields(USERS_PII_FIELDS),
+    *KAFKA_METADATA_FIELDS,
+])
+
+CARDS_CHANGES_SCHEMA: pa.Schema = pa.schema([*build_cards_fields(CARDS_COLUMNS), *KAFKA_METADATA_FIELDS])
+TRANSACTIONS_CHANGES_SCHEMA: pa.Schema = pa.schema([*build_string_fields(TRANSACTION_COLUMNS), *KAFKA_METADATA_FIELDS])
+
+STREAM_AUDIT_SCHEMA: pa.Schema = pa.schema([
+    pa.field("batch_id", pa.string()),
+    pa.field("topic", pa.string()),
+    pa.field("partition", pa.int32()),
+    pa.field("offset_from", pa.int64()),
+    pa.field("offset_to", pa.int64()),
+    pa.field("events_read", pa.int64()),
+    pa.field("events_written", pa.int64()),
+    pa.field("inserts_written", pa.int64()),
+    pa.field("updates_written", pa.int64()),
+    pa.field("events_rejected", pa.int64()),
+    pa.field("max_event_ts", TIMESTAMP_TYPE),
+    pa.field("lag_after", pa.int64()),
+    pa.field("started_at", TIMESTAMP_TYPE),
+    pa.field("ended_at", TIMESTAMP_TYPE),
+    pa.field("status", pa.string()),
+    pa.field("error_msg", pa.string()),
+])
+
 INGESTION_AUDIT_SCHEMA: pa.Schema = pa.schema([
     pa.field("batch_id", pa.string()),
     pa.field("source_id", pa.string()),
@@ -282,6 +331,11 @@ TRANSACTIONS_URI: str = f"{LAKE_PREFIXES['bronze']}/cc_transactions"
 INGESTION_AUDIT_URI: str = f"{LAKE_PREFIXES['ops']}/ingestion_audit"
 DQ_RESULTS_URI: str = f"{LAKE_PREFIXES['ops']}/dq_results"
 SOURCE_CHECKSUM_URI: str = f"{LAKE_PREFIXES['ops']}/source_checksum"
+USERS_CHANGES_URI: str = f"{LAKE_PREFIXES['bronze']}/users_changes"
+USERS_PII_CHANGES_URI: str = f"{LAKE_PREFIXES['pii']}/users_pii_changes"
+CARDS_CHANGES_URI: str = f"{LAKE_PREFIXES['bronze']}/cards_changes"
+TRANSACTIONS_CHANGES_URI: str = f"{LAKE_PREFIXES['bronze']}/cc_transactions_changes"
+STREAM_AUDIT_URI: str = f"{LAKE_PREFIXES['ops']}/stream_audit"
 
 # Bảng do cc_maintenance gom file nhỏ và dọn file cũ: URI → Connection của bucket
 LAKE_TABLES: dict[str, str] = {
@@ -292,4 +346,9 @@ LAKE_TABLES: dict[str, str] = {
     INGESTION_AUDIT_URI: LAKE_CONN_ID,
     DQ_RESULTS_URI: LAKE_CONN_ID,
     SOURCE_CHECKSUM_URI: LAKE_CONN_ID,
+    USERS_CHANGES_URI: LAKE_CONN_ID,
+    USERS_PII_CHANGES_URI: PII_CONN_ID,
+    CARDS_CHANGES_URI: LAKE_CONN_ID,
+    TRANSACTIONS_CHANGES_URI: LAKE_CONN_ID,
+    STREAM_AUDIT_URI: LAKE_CONN_ID,
 }

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import duckdb
@@ -70,6 +71,17 @@ GOLD_TABLES_SQL: list[str] = [
         ('run-old', 'silver', 'SU1', 'error', 'fail', 'cũ', 'đk', TIMESTAMPTZ '2020-03-01 10:00:00+00'),
         ('run-old', 'gold', 'GS1', 'error', 'fail', 'cũ', 'đk', TIMESTAMPTZ '2020-03-01 10:01:00+00')
     ) t(batch_id, object, rule_id, level, status, observed, expected, checked_at)""",
+    """CREATE TABLE gold.ops_stream_audit AS SELECT * FROM (VALUES
+        ('b1', 'cc.users', 0, 0, 1, 2, 2, 1, 1, 0, TIMESTAMPTZ '2026-12-09 03:00:00+00', 0,
+         TIMESTAMPTZ '2026-12-09 03:00:10+00', TIMESTAMPTZ '2026-12-09 03:00:20+00', 'success', ''),
+        ('b1', 'cc.transactions', 1, 0, 9, 10, 9, 9, 0, 1, TIMESTAMPTZ '2026-12-09 03:00:05+00', 0,
+         TIMESTAMPTZ '2026-12-09 03:00:10+00', TIMESTAMPTZ '2026-12-09 03:00:25+00', 'success', ''),
+        ('b2', 'cc.transactions', 1, 10, 12, 3, 3, 3, 0, 0, TIMESTAMPTZ '2026-12-09 03:01:00+00', 4,
+         TIMESTAMPTZ '2026-12-09 03:01:10+00', TIMESTAMPTZ '2026-12-09 03:01:30+00', 'success', ''),
+        ('b3', 'cc.cards', 0, 0, 0, 1, 0, 0, 0, 0, NULL, 0,
+         TIMESTAMPTZ '2026-12-09 03:01:40+00', TIMESTAMPTZ '2026-12-09 03:01:45+00', 'failed', 'lỗi giả')
+    ) t(batch_id, topic, "partition", offset_from, offset_to, events_read, events_written, inserts_written, updates_written, events_rejected,
+        max_event_ts, lag_after, started_at, ended_at, status, error_msg)""",
 ]
 
 
@@ -89,6 +101,44 @@ def warehouse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.fixture
 def client() -> TestClient:
     return TestClient(app)
+
+
+def test_stream_report_counts_batches_lag_and_latency(warehouse: Path, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    gold_written = datetime(2026, 12, 9, 3, 2, tzinfo=timezone.utc).timestamp()  # gold ghi xong sau lô cuối
+    monkeypatch.setattr(gold, "published_version", lambda: (gold_written, False))
+
+    body = client.get("/api/reports/stream").json()
+
+    status = body["status"]
+    assert (status["batch_cnt"], status["written_cnt"], status["rejected_cnt"], status["failed_cnt"]) == (2, 14, 1, 1)
+    assert status["lag_cnt"] == 4  # lô cuối của từng partition
+    assert status["latency_seconds"] == 60.0  # 03:02:00 − sự kiện cuối 03:01:00
+    assert status["last_event_ts"] == "2026-12-09 10:01:00"  # giờ Việt Nam
+    assert body["daily"] == [{"day": "2026-12-09", "rejected": 1, "transactions_inserts": 12, "transactions_updates": 0,
+                              "users_inserts": 1, "users_updates": 1}]
+    assert [row["source"] for row in body["batches"]] == ["cards", "transactions", "transactions", "users"]
+
+
+def test_version_reads_file_time_without_opening_it(warehouse: Path, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gold, "run_sql", lambda *args: pytest.fail("không được mở warehouse"))
+    marker = gold.published_marker(str(warehouse))
+    marker.unlink(missing_ok=True)
+
+    # chưa có file đánh dấu: lấy mtime warehouse
+    body = client.get("/api/version").json()
+    assert (body["version"], body["updating"]) == (warehouse.stat().st_mtime, False)
+
+    # publish_ops chạm file đánh dấu sau khi ghi xong: phiên bản = lúc đánh dấu, không còn đang dựng lại
+    os.utime(warehouse, (1000, 1000))
+    marker.touch()
+    os.utime(marker, (2000, 2000))
+    body = client.get("/api/version").json()
+    assert (body["version"], body["updating"]) == (2000, False)
+
+    # dbt ghi warehouse sau lần đánh dấu (silver xong, gold chưa): phiên bản giữ nguyên, báo đang dựng lại
+    os.utime(warehouse, (3000, 3000))
+    body = client.get("/api/version").json()
+    assert (body["version"], body["updating"]) == (2000, True)
 
 
 def test_health_does_not_open_the_warehouse(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:

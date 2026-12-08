@@ -1,6 +1,7 @@
 version: 2
 
-# Bronze: bảng Delta trên RustFS, đọc trực tiếp bằng delta_scan (không chép về DuckDB)
+# Bronze: bảng Delta trên RustFS, đọc trực tiếp bằng delta_scan (không chép về DuckDB).
+# *_changes: sự kiện thay đổi từ Kafka (B3), cùng cột với bảng gốc, thêm vị trí message (_kafka_*), loại thay đổi (_op) và thời điểm phát sinh (_event_ts)
 sources:
   - name: bronze
     meta:
@@ -9,3 +10,6 @@ sources:
       - name: users
       - name: cards
       - name: cc_transactions
+      - name: users_changes
+      - name: cards_changes
+      - name: cc_transactions_changes

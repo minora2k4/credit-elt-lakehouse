@@ -75,6 +75,32 @@ def upsert_table(uri: str, data: pa.Table, keys: list[str], conn_id: str = LAKE_
     merger.when_matched_update_all().when_not_matched_insert_all().execute()
 
 
+def insert_new_rows(uri: str, data: pa.Table, keys: list[str], conn_id: str = LAKE_CONN_ID) -> int:
+    """Chỉ thêm các dòng có khoá chưa có trong bảng Delta (MERGE không cập nhật): đọc lại cùng message Kafka không sinh dòng trùng, không sửa dòng đã ghi.
+
+    Args:
+        uri: URI bảng Delta; chưa có thì tạo.
+        data: Bảng Arrow cần thêm.
+        keys: Các cột làm khoá (vị trí message trong Kafka).
+        conn_id: Connection của bucket đích.
+
+    Returns:
+        Số dòng đã thêm.
+    """
+    options = get_storage_options(conn_id)
+    if not DeltaTable.is_deltatable(uri, storage_options=options):
+        write_deltalake(uri, data, mode="append", storage_options=options, writer_properties=WRITER_PROPERTIES)
+        return data.num_rows
+    conditions = []
+    for key in keys:
+        conditions.append(f"t.{key} = s.{key}")
+    table = DeltaTable(uri, storage_options=options)
+    merger = table.merge(source=data, predicate=" AND ".join(conditions), source_alias="s", target_alias="t", writer_properties=WRITER_PROPERTIES)
+    metrics = merger.when_not_matched_insert_all().execute()
+    log.info("Đã thêm %s/%s dòng vào %s", metrics["num_target_rows_inserted"], data.num_rows, uri)
+    return int(metrics["num_target_rows_inserted"])
+
+
 def open_lake_tables() -> Iterator[tuple[str, DeltaTable]]:
     """Mở lần lượt các bảng Delta trong ``LAKE_TABLES``; bảng chưa có thì bỏ qua.
 

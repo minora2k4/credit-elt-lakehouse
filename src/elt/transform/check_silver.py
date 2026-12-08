@@ -12,7 +12,9 @@ import duckdb
 from airflow.sdk import Variable
 
 from src.elt.load import storage
-from src.elt.load.config import LAKE_CONN_ID, PROJECT_DIR, TRANSACTIONS_URI, get_storage_options, new_batch_id, setup_logging
+from src.elt.load.config import (
+    LAKE_CONN_ID, PROJECT_DIR, TRANSACTIONS_CHANGES_URI, TRANSACTIONS_URI, get_storage_options, new_batch_id, setup_logging,
+)
 from src.elt.load.quality import (
     LEVEL_ERROR, LEVEL_WARN, DataQualityReport, DQError, IngestionAudit, YearTotals, fetch_year_totals, query_year_totals,
     reconcile_years,
@@ -26,6 +28,12 @@ MANIFEST_FILE: Path = TARGET_DIR / "manifest.json"
 PASSED_STATUS: str = "pass"  # mọi trạng thái khác (fail, warn, error, skipped) đều tính là không đạt
 STEPS: list[str] = ["check", "dbt-env"]
 OBJECT_NAME: str = "silver"
+
+# Giao dịch ở bronze = file gốc ∪ giao dịch mới từ Kafka (B3)
+BRONZE_TRANSACTIONS: str = f"""(
+    SELECT "year", amount, is_fraud FROM delta_scan('{TRANSACTIONS_URI}')
+    UNION ALL SELECT "year", amount, is_fraud FROM delta_scan('{TRANSACTIONS_CHANGES_URI}')
+)"""
 
 SILVER_YEAR_TOTALS_SQL: str = """
     SELECT year(txn_date), count(*), sum(amount_usd), count_if(is_fraud)
@@ -111,7 +119,7 @@ def report_dbt_rules(report: DataQualityReport, results: list[DbtTestResult]) ->
 
 
 def reconcile_by_year(report: DataQualityReport, connection: duckdb.DuckDBPyConnection) -> YearTotals:
-    """SR1: theo từng năm, số dòng, tổng tiền và số giao dịch gian lận của silver phải khớp bronze.
+    """SR1: theo từng năm, số dòng, tổng tiền và số giao dịch gian lận của silver phải khớp bronze (file gốc ∪ giao dịch từ Kafka).
 
     Args:
         report: Báo cáo kiểm tra chất lượng của lần chạy.
@@ -120,7 +128,7 @@ def reconcile_by_year(report: DataQualityReport, connection: duckdb.DuckDBPyConn
     Returns:
         Tổng của cả silver (số dòng, tổng tiền, số fraud), để ghi vào nhật ký chạy.
     """
-    bronze = query_year_totals(connection, f"delta_scan('{TRANSACTIONS_URI}')")
+    bronze = query_year_totals(connection, BRONZE_TRANSACTIONS)
     silver = fetch_year_totals(connection, SILVER_YEAR_TOTALS_SQL)
     return reconcile_years(report, "SR1", ("bronze", "silver"), bronze, silver)
 
@@ -141,7 +149,7 @@ def run(batch_id: str) -> None:
         connection = storage.create_duckdb_connection()
         connection.execute(f"ATTACH '{Variable.get('warehouse_path')}' AS silver_db (READ_ONLY)")
         silver_total = reconcile_by_year(report, connection)
-        audit.rows_read = connection.sql(f"SELECT count(*) FROM delta_scan('{TRANSACTIONS_URI}')").fetchone()[0]
+        audit.rows_read = connection.sql(f"SELECT count(*) FROM {BRONZE_TRANSACTIONS}").fetchone()[0]
         audit.rows_written = silver_total.rows
         audit.control_total = silver_total.amount
         report.flush()

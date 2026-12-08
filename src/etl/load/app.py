@@ -3,7 +3,7 @@
 import io
 import zipfile
 from collections.abc import Awaitable, Callable
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Literal
 from xml.sax.saxutils import escape
@@ -86,6 +86,18 @@ def health() -> dict:
         ``{"status": "ok"}``.
     """
     return {"status": "ok"}
+
+
+@app.get("/api/version")
+def version() -> dict:
+    """Phiên bản dữ liệu = lúc gold được ghi xong lần cuối (không mở file). Dashboard hỏi theo chu kỳ người dùng chọn để tự tải lại khi gold đổi.
+
+    Returns:
+        ``version`` (giây, epoch), ``updated_at`` (giờ Việt Nam) và ``updating`` (dbt đang dựng lại warehouse).
+    """
+    modified_time, updating = gold.published_version()
+    updated_at = datetime.fromtimestamp(modified_time, charts.REPORT_ZONE)
+    return {"version": modified_time, "updated_at": updated_at.strftime("%Y-%m-%d %H:%M:%S"), "updating": updating}
 
 
 def date_range(start: date | None, end: date | None) -> tuple[dict, dict]:
@@ -242,6 +254,16 @@ def reconciliation() -> dict:
         Dữ liệu báo cáo.
     """
     return reconciliation_report()
+
+
+@app.get("/api/reports/stream")
+def stream_report() -> dict:
+    """Báo cáo dữ liệu stream (B3): sự kiện Kafka nạp vào lakehouse, độ trễ tới gold, message lỗi.
+
+    Returns:
+        Dữ liệu báo cáo.
+    """
+    return charts.stream(gold.fetch("stream_status"), gold.fetch("stream_daily"), gold.fetch("stream_batches"), gold.published_version()[0])
 
 
 @app.get("/api/reports/credit-risk")

@@ -1,6 +1,7 @@
 """cc_elt: luồng ELT chính (nguồn → bronze → silver → gold), chạy tay 1 lần. Gồm B1 (ingest 3 nguồn → bronze), silver và gold (dbt → warehouse.duckdb)."""
 
 import os
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from functools import wraps
@@ -12,6 +13,10 @@ from cosmos import DbtTaskGroup, ExecutionConfig, ProfileConfig, ProjectConfig, 
 from cosmos.constants import InvocationMode, LoadMode, TestBehavior
 
 DEFAULT_ARGS: dict = {"retries": 2, "retry_delay": timedelta(minutes=5)}
+STREAM_DAG_ID: str = "cc_stream"
+ACTIVE_STATES: list[str] = ["queued", "running"]
+STREAM_WAIT_SECONDS: int = 900
+STREAM_POLL_SECONDS: int = 10
 
 DBT_PROJECT_DIR: str = "/opt/project/src/elt/transform"
 DBT_EXECUTABLE: str = os.environ.get("DBT_EXECUTABLE", "/opt/airflow/dbt_venv/bin/dbt")
@@ -30,6 +35,8 @@ DBT_TEST_COMMAND: str = f"cd {DBT_PROJECT_DIR} && {DBT_EXECUTABLE} test --profil
 
 def build_dbt_group(group_id: str, tag: str) -> DbtTaskGroup:
     """Nhóm task Cosmos, mỗi model hoặc seed có tag này là một task (test chạy riêng một lần sau cùng).
+
+    Chạy ``--full-refresh``: bronze vừa nạp lại toàn bộ nên model incremental (``fct_transactions``) cũng dựng lại từ đầu.
 
     Args:
         group_id: Tên nhóm task trong DAG.
@@ -52,7 +59,7 @@ def build_dbt_group(group_id: str, tag: str) -> DbtTaskGroup:
             dbt_executable_path=DBT_EXECUTABLE,
             select=[f"tag:{tag}"],
         ),
-        operator_args={"env": DBT_ENV, "pool": DBT_POOL, "install_deps": False},
+        operator_args={"env": DBT_ENV, "pool": DBT_POOL, "install_deps": False, "full_refresh": True},
     )
 
 
@@ -101,9 +108,19 @@ def cc_elt() -> None:
 
     @task
     def check_prerequisites() -> None:
+        # Chờ lượt cc_stream đang chạy xong (lượt mới của cc_stream tự bỏ qua khi thấy cc_elt đang chạy): hai DAG cùng ghi lake/ops
         from src.elt.load import bronze
+        from src.stream import consume
 
+        ti = get_current_context()["ti"]
+        deadline = time.monotonic() + STREAM_WAIT_SECONDS
+        while ti.get_dr_count(dag_id=STREAM_DAG_ID, states=ACTIVE_STATES) > 0:
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"{STREAM_DAG_ID} vẫn chạy sau {STREAM_WAIT_SECONDS} giây")
+            print(f"Chờ {STREAM_DAG_ID} chạy xong...")
+            time.sleep(STREAM_POLL_SECONDS)
         bronze.check_prerequisites()
+        consume.ensure_change_tables()  # dbt đọc cả *_changes (B3) nên bảng phải có, kể cả khi chưa có sự kiện nào
 
     @task
     @fail_fast_on_dq

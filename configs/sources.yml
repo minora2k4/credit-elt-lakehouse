@@ -76,3 +76,21 @@ transactions:
     - Is Fraud?
   # Số dòng mỗi lô khi đọc và ghi
   batch_rows: 1000000
+
+# B3: sự kiện thay đổi từ Kafka (thêm user, thẻ, giao dịch; sửa user, thẻ) → bảng *_changes trong bronze
+stream:
+  topics:
+    users: cc.users
+    cards: cc.cards
+    transactions: cc.transactions
+  partitions: 3
+  # message lỗi kèm lý do; không ghi xuống lake vì message thô còn PAN, CVV, PII
+  dead_letter_topic: cc.dead_letter
+  dead_letter_partitions: 1
+  group_id: cc_stream
+  # số message tối đa mỗi topic trong một lượt cc_stream, và số giây chờ message khi đọc
+  max_messages_per_topic: 50000
+  poll_timeout_seconds: 5
+  # thẻ, giao dịch đến trước bản ghi cha (user, thẻ ở topic khác) được giữ lại chờ tối đa chừng này phút rồi mới chuyển dead letter;
+  # trong lúc chờ, các message sau nó trong cùng partition cũng chờ (giữ thứ tự offset)
+  parent_grace_minutes: 2

@@ -38,6 +38,7 @@ const ICONS = {
   printer: '<path d="M7 9V3.5h10V9"/><rect x="3.5" y="9" width="17" height="8" rx="2"/><path d="M7 14h10v6.5H7z"/>',
   check: '<circle cx="12" cy="12" r="9"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
   x: '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6M15 9l-6 6"/>',
+  refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.6v.1"/>',
 };
 
@@ -81,7 +82,20 @@ const HELP = {
   highUtil: "Khách có chi tiêu trung bình tháng (12 tháng cuối) lớn hơn 80% tổng hạn mức.",
   both: "Khách vượt cả hai ngưỡng: nợ cao và dùng hạn mức cao.",
   flaggedLimit: "Tổng hạn mức của các khách cần theo dõi: phần dư nợ tối đa có thể chịu rủi ro.",
+  streamLastEvent: "Thời điểm phát sinh (event_ts) của sự kiện mới nhất đã nạp vào lakehouse, giờ Việt Nam.",
+  streamGold: "Lúc lượt gần nhất ghi xong gold (bước publish_ops cuối lượt cc_elt, cc_stream), giờ Việt Nam. Dashboard tự tải lại theo mốc này.",
+  streamLatency: "Độ trễ = lúc gold được ghi lần cuối − thời điểm phát sinh của sự kiện mới nhất: từ lúc sự kiện vào Kafka tới lúc hiện trên dashboard. Mục tiêu ≤ 3 phút (sự kiện đến giữa lượt cc_stream đang chạy phải chờ lượt sau). Trống khi gold chưa dựng lại sau lô nạp cuối.",
+  streamLag: "Số message còn trong Kafka chưa nạp, đo ở lượt nạp cuối của từng partition. Lớn hơn 0 nghĩa là lượt sau sẽ nạp tiếp.",
+  streamRejected: "Tổng số message bị loại (sai định dạng K1, sai khoá K2) và chuyển sang topic cc.dead_letter kèm lý do. Message lỗi không vào lake vì còn PAN, CVV, PII gốc.",
+  streamWritten: "Tổng số sự kiện đã ghi vào các bảng *_changes của bronze (thêm + sửa), qua mọi lô.",
+  streamHeld: "Thêm: bản ghi mới (op = c). Sửa: bản ghi đầy đủ sau khi sửa (op = u); silver giữ bản mới nhất của mỗi user, thẻ.",
+  streamOffset: "Đoạn offset Kafka của lô trong partition: offset là số thứ tự message, dùng làm khoá để đọc lại không sinh dòng trùng.",
 };
+const SOURCE_NAMES = { users: "Chủ thẻ", cards: "Thẻ", transactions: "Giao dịch" };
+const REFRESH_STORAGE_KEY = "mis.refreshSeconds";
+const DEFAULT_REFRESH_SECONDS = 10;
+const RETRY_MS = 5000;
+const FRESH_HIGHLIGHT_MS = 8000;
 
 const loadedPages = {};
 const charts = {};
@@ -132,6 +146,24 @@ function count(value) {
 
 function ratioText(value, digits = 2) {
   return isMissing(value) ? "–" : value.toFixed(digits).replace(".", ",");
+}
+
+function durationText(seconds) {
+  if (isMissing(seconds)) {
+    return "–";
+  }
+  const total = Math.round(seconds);
+  if (total < 60) {
+    return `${total} giây`;
+  }
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  return hours ? `${hours} giờ ${minutes} phút` : `${minutes} phút ${total % 60} giây`;
+}
+
+// "2026-12-09 10:15:30" → "10:15:30 09/12"
+function timeText(stamp) {
+  return stamp ? `${stamp.slice(11, 19)} ${stamp.slice(8, 10)}/${stamp.slice(5, 7)}` : "–";
 }
 
 function dateText(isoDate) {
@@ -206,7 +238,7 @@ window.addEventListener("scroll", hideHelp, { passive: true });
 
 // tiêu đề có giải thích: thêm biểu tượng (i) và cho phép dùng bàn phím
 function markHelpTitles() {
-  document.querySelectorAll("h2[data-help], .tag[data-help], #date-control, #period-control, .sidebar-foot").forEach((element) => {
+  document.querySelectorAll("h2[data-help], .tag[data-help], #date-control, #period-control, #refresh-control, .sidebar-foot").forEach((element) => {
     element.tabIndex = 0;
     if (element.tagName === "H2" && !element.querySelector(".info")) {
       element.insertAdjacentHTML("beforeend", `<span class="info">${icon("info")}</span>`);
@@ -379,13 +411,20 @@ function applyRange(from, to) {
   document.getElementById("date-end").value = end;
 }
 
-function setupDateControl() {
+// giới hạn ô chọn ngày theo khoảng gold có dữ liệu (gọi lại khi gold đổi)
+function setBounds(bounds) {
+  dataBounds = bounds;
+  for (const id of ["date-start", "date-end"]) {
+    document.getElementById(id).min = bounds.first_date;
+    document.getElementById(id).max = bounds.as_of_date;
+  }
+  document.getElementById("as-of").textContent = "Dữ liệu đến " + dateText(bounds.as_of_date);
+}
+
+function setupDateControl(bounds) {
   const startInput = document.getElementById("date-start");
   const endInput = document.getElementById("date-end");
-  for (const input of [startInput, endInput]) {
-    input.min = dataBounds.first_date;
-    input.max = dataBounds.as_of_date;
-  }
+  setBounds(bounds);
   document.getElementById("date-control").addEventListener("submit", (event) => {
     event.preventDefault();
     const start = startInput.value || dataBounds.first_date;
@@ -397,7 +436,6 @@ function setupDateControl() {
     writeHash(readHash().page, start, end);
   });
   document.getElementById("date-reset").addEventListener("click", () => writeHash(readHash().page, dataBounds.first_date, dataBounds.as_of_date));
-  document.getElementById("as-of").textContent = "Dữ liệu đến " + dateText(dataBounds.as_of_date);
 }
 
 // ---------- Tổng quan chi tiêu ----------
@@ -813,8 +851,42 @@ async function loadRisk() {
 
 // ---------- Báo cáo ----------
 
+function renderStream(report) {
+  const status = document.getElementById("stream-status");
+  const st = report.status;
+  if (!st.batch_cnt) {
+    status.className = "report-status idle";
+    status.innerHTML = `${icon("info")} Chưa có sự kiện nào từ Kafka: bật DAG cc_stream rồi gửi sự kiện bằng python -m src.stream.produce.`;
+  } else if (st.failed_cnt) {
+    status.className = "report-status bad";
+    status.innerHTML = `${icon("x")} Có ${count(st.failed_cnt)} lô nạp lỗi, xem bảng các lô bên dưới; lô lỗi không commit offset nên lượt sau đọc lại.`;
+  } else {
+    status.className = "report-status ok";
+    status.innerHTML = `${icon("check")} Mọi lô nạp đều thành công: ${count(st.batch_cnt)} lô, ${count(st.written_cnt)} sự kiện đã vào lakehouse.`;
+  }
+  setCards("stream-cards", [
+    { icon: "zap", label: "Sự kiện mới nhất", value: timeText(st.last_event_ts), help: HELP.streamLastEvent },
+    { icon: "database", label: "Gold cập nhật lúc", value: timeText(st.gold_updated_at), help: HELP.streamGold },
+    { icon: "trend", label: "Độ trễ sự kiện → gold", value: durationText(st.latency_seconds), help: HELP.streamLatency },
+    { icon: "file", label: "Sự kiện đã nạp", value: count(st.written_cnt || 0), help: HELP.streamWritten },
+    { icon: "calendar", label: "Message còn chờ", value: count(st.lag_cnt || 0), help: HELP.streamLag },
+    { icon: "alert", label: "Message lỗi (dead letter)", value: count(st.rejected_cnt || 0), help: HELP.streamRejected },
+  ]);
+  fillTable("stream-daily", ["Ngày (giờ VN)", ["User mới", HELP.streamHeld], "User sửa", "Thẻ mới", "Thẻ sửa", "Giao dịch mới", ["Message lỗi", HELP.streamRejected]],
+    report.daily.map((d) => [dateText(d.day), count(d.users_inserts || 0), count(d.users_updates || 0), count(d.cards_inserts || 0),
+      count(d.cards_updates || 0), count(d.transactions_inserts || 0), count(d.rejected)]), [1, 2, 3, 4, 5, 6]);
+  fillTable("stream-batches", ["Kết thúc (giờ VN)", "Mã lần chạy", "Nguồn", "Partition", ["Offset", HELP.streamOffset], "Đọc", ["Thêm", HELP.streamHeld], "Sửa",
+    ["Lỗi", HELP.streamRejected], ["Còn chờ", HELP.streamLag], "Trạng thái"],
+    report.batches.map((b) => [b.ended_at, b.batch_id, SOURCE_NAMES[b.source] || b.source, b.partition, `${b.offset_from}–${b.offset_to}`, count(b.events_read),
+      count(b.inserts_written), count(b.updates_written), count(b.events_rejected), count(b.lag_after),
+      b.status === "success" ? badge("pass") : `<span class="badge fail"${helpAttr(b.error_msg)}>Lỗi</span>`]), [3, 5, 6, 7, 8, 9]);
+}
+
 async function loadReports() {
-  const [recon, credit] = await Promise.all([getJson("/api/reports/reconciliation"), getJson("/api/reports/credit-risk")]);
+  const [recon, credit, stream] = await Promise.all([
+    getJson("/api/reports/reconciliation"), getJson("/api/reports/credit-risk"), getJson("/api/reports/stream"),
+  ]);
+  renderStream(stream);
   const status = document.getElementById("recon-status");
   status.className = "report-status " + (recon.all_passed ? "ok" : "bad");
   status.innerHTML = recon.all_passed
@@ -896,6 +968,134 @@ async function openPage() {
   resizeCharts();
 }
 
+// ---------- Tự tải lại khi gold đổi (B3) ----------
+
+let loadedVersion = null;
+let loadedUpdatedAt = null;
+let refreshSeconds = DEFAULT_REFRESH_SECONDS;
+let pollTimer = null;
+let freshTimer = null;
+let checking = false;
+
+function setLive(text, state = "") {
+  const pill = document.getElementById("live-pill");
+  pill.classList.remove("updating", "fresh");
+  if (state) {
+    pill.classList.add(state);
+  }
+  document.getElementById("live-text").textContent = text;
+}
+
+function showLoadedTime() {
+  const time = timeText(loadedUpdatedAt);
+  setLive(refreshSeconds ? `Gold cập nhật ${time}` : `Đang xem gold lúc ${time}`);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchVersion() {
+  try {
+    const response = await fetch("/api/version", { cache: "no-store" });
+    return response.ok ? await response.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+// tải lại khoảng ngày và trang đang xem (trang khác tải lại khi mở); lỗi được ném ra để lần hỏi sau thử lại
+async function refreshData() {
+  setBounds(await getJson("/api/dates"));
+  for (const name of Object.keys(loadedPages)) {
+    delete loadedPages[name];
+  }
+  const state = readHash();
+  applyRange(state.from, state.to);
+  await LOADERS[state.page]();
+  loadedPages[state.page] = PAGES[state.page].dates ? rangeQuery() : "fixed";
+  resizeCharts();
+}
+
+// /api/version đổi khi publish_ops ghi xong cả lượt (silver, gold, ops): tải lại trang đang xem một lần
+async function checkVersion() {
+  if (checking || document.hidden) {
+    return;
+  }
+  checking = true;
+  try {
+    const info = await fetchVersion();
+    if (!info) {
+      return;
+    }
+    if (loadedVersion === null || info.version === loadedVersion) {
+      loadedVersion = info.version;
+      loadedUpdatedAt = info.updated_at;
+      if (info.updating) {
+        setLive("Gold đang được dựng lại…", "updating");
+      } else if (!document.getElementById("live-pill").classList.contains("fresh")) {
+        showLoadedTime();
+      }
+      return;
+    }
+    setLive("Đang tải dữ liệu mới…", "updating");
+    for (;;) {
+      try {
+        await refreshData();
+        break;
+      } catch (error) {
+        if (error.status !== 503) {
+          showError(error);
+          return;
+        }
+        // lượt sau đã bắt đầu ghi warehouse (503): chờ một nhịp rồi thử lại
+        await sleep(RETRY_MS);
+        if (!refreshSeconds) {
+          showLoadedTime();
+          return;
+        }
+      }
+    }
+    loadedVersion = info.version;
+    loadedUpdatedAt = info.updated_at;
+    setLive(`Dữ liệu mới lúc ${timeText(loadedUpdatedAt)}`, "fresh");
+    clearTimeout(freshTimer);
+    freshTimer = setTimeout(showLoadedTime, FRESH_HIGHLIGHT_MS);
+  } finally {
+    checking = false;
+  }
+}
+
+function startPolling() {
+  clearInterval(pollTimer);
+  pollTimer = refreshSeconds ? setInterval(checkVersion, refreshSeconds * 1000) : null;
+}
+
+// chu kỳ hỏi /api/version do người dùng chọn, lưu trong trình duyệt; 0 = tắt
+function setupRefreshControl() {
+  const select = document.getElementById("refresh-interval");
+  const allowed = [...select.options].map((option) => Number(option.value));
+  const saved = Number(localStorage.getItem(REFRESH_STORAGE_KEY) ?? DEFAULT_REFRESH_SECONDS);
+  refreshSeconds = allowed.includes(saved) ? saved : DEFAULT_REFRESH_SECONDS;
+  select.value = String(refreshSeconds);
+  select.addEventListener("change", () => {
+    refreshSeconds = Number(select.value);
+    localStorage.setItem(REFRESH_STORAGE_KEY, String(refreshSeconds));
+    startPolling();
+    if (refreshSeconds) {
+      checkVersion();
+    } else if (loadedUpdatedAt) {
+      showLoadedTime();
+    }
+  });
+  // tab bị ẩn thì không hỏi; mở lại tab thì hỏi ngay
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && refreshSeconds) {
+      checkVersion();
+    }
+  });
+}
+
 function navigate(page) {
   const full = isFullRange();
   location.hash = "/" + page + (full ? "" : `?from=${range.start}&to=${range.end}`);
@@ -916,8 +1116,12 @@ window.addEventListener("hashchange", openPage);
 
 getJson("/api/dates")
   .then((bounds) => {
-    dataBounds = bounds;
-    setupDateControl();
+    setupDateControl(bounds);
     return openPage();
+  })
+  .then(() => {
+    setupRefreshControl();
+    checkVersion();
+    startPolling();
   })
   .catch(showError);

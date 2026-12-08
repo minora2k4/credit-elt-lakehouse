@@ -1,7 +1,28 @@
 -- Fact: 1 dòng / giao dịch, đổi kiểu và chuẩn hoá từ bronze. Giá trị không đọc được thành NULL để test báo lỗi, không tự vá.
--- Nguồn không có ID nên txn_key = md5 của các cột giao dịch + dup_seq.
+-- Giao dịch = file gốc (cc_transactions) ∪ giao dịch mới từ Kafka (cc_transactions_changes, B3).
+-- File gốc không có ID nên txn_key = md5 của các cột giao dịch + dup_seq; giao dịch từ Kafka lấy txn_key theo vị trí message (topic, partition, offset).
 -- dup_seq đánh số các dòng trùng đủ cột khoá; order by mọi cột còn lại để cùng một dòng luôn nhận cùng số ở mọi lần dựng.
-with typed as (
+-- Incremental: cc_elt dựng lại toàn bộ (--full-refresh); cc_stream chỉ thêm giao dịch Kafka nạp từ lượt trước trở đi
+-- (lấy lại cả lô cuối đã có, delete+insert theo txn_key nên không trùng), không phải quét lại 24 triệu dòng của file gốc.
+{{ config(materialized='incremental', unique_key='txn_key', incremental_strategy='delete+insert', on_schema_change='fail') }}
+
+with streamed as (
+    select *, true as from_kafka
+    from {{ source('bronze', 'cc_transactions_changes') }}
+    {% if is_incremental() %}
+    where _ingested_at >= (select coalesce(max(loaded_at), '1900-01-01'::timestamptz) from {{ this }} where from_kafka)
+    {% endif %}
+),
+
+all_rows as (
+    {% if not is_incremental() %}
+    select *, false as from_kafka from {{ source('bronze', 'cc_transactions') }}
+    union all by name
+    {% endif %}
+    select * from streamed
+),
+
+typed as (
     select
         "user"::integer as user_id,
         card::integer as card_index,
@@ -30,22 +51,30 @@ with typed as (
         mcc::integer as mcc,
         case when errors is null then []::varchar[] else string_split_regex(errors, '\s*,\s*') end as error_list,
         errors is not null as has_error,
-        case is_fraud when 'Yes' then true when 'No' then false end as is_fraud
-    from {{ source('bronze', 'cc_transactions') }}
+        case is_fraud when 'Yes' then true when 'No' then false end as is_fraud,
+        from_kafka,
+        _kafka_topic,
+        _kafka_partition,
+        _kafka_offset,
+        _ingested_at as loaded_at
+    from all_rows
 ),
 
 numbered as (
     select
         *,
         row_number() over (
-            partition by user_id, card_index, year, month, day, time_str, amount_usd, merchant_id, mcc
+            partition by from_kafka, user_id, card_index, year, month, day, time_str, amount_usd, merchant_id, mcc
             order by channel, merchant_city, merchant_state_code, merchant_country, merchant_zip, error_list, is_fraud
         ) as dup_seq
     from typed
 )
 
 select
-    md5(concat_ws('|', user_id, card_index, year, month, day, time_str, amount_usd, merchant_id, mcc, dup_seq)) as txn_key,
+    case
+        when from_kafka then md5(concat_ws('|', 'kafka', _kafka_topic, _kafka_partition, _kafka_offset))
+        else md5(concat_ws('|', user_id, card_index, year, month, day, time_str, amount_usd, merchant_id, mcc, dup_seq))
+    end as txn_key,
     make_date(year, month, day) as txn_date,
     user_id || '-' || card_index as card_key,
     user_id,
@@ -63,6 +92,8 @@ select
     merchant_zip,
     error_list,
     has_error,
-    is_fraud
+    is_fraud,
+    from_kafka,
+    loaded_at
 from numbered
 order by txn_date

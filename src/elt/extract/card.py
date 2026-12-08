@@ -56,6 +56,40 @@ def validate_raw_cards(raw: pd.DataFrame, report: DataQualityReport) -> None:
     report.flush()
 
 
+def row_problems(records: list[dict]) -> list[str | None]:
+    """C1, C3, C4 cho từng bản ghi thẻ (dùng cho sự kiện Kafka của B3); khoá trùng (C2) do bước kiểm tra khoá của B3 xử lý.
+
+    Args:
+        records: Bản ghi thẻ (``data`` của sự kiện), giá trị là chuỗi như cards.csv.
+
+    Returns:
+        Mỗi bản ghi một phần tử: None nếu đạt, hoặc lý do không đạt.
+    """
+    expected_columns = set(CARDS_COLUMNS)
+    problems: list[str | None] = []
+    for record in records:
+        if set(record) != expected_columns:
+            problems.append(f"cột khác sources.yml: thiếu {sorted(expected_columns - set(record))}, lạ {sorted(set(record) - expected_columns)}")
+            continue
+        if any(record[column] is None for column in CARDS_COLUMNS):
+            problems.append("có trường rỗng (null)")
+            continue
+        pan = record[PAN_COLUMN]
+        expected_length = AMEX_PAN_LENGTH if record["Card Brand"] == AMEX_BRAND else DEFAULT_PAN_LENGTH
+        checks = [
+            (pan.isdigit() and len(pan) == expected_length, "PAN phải toàn số, 16 số (Amex 15)"),
+            (re.fullmatch(r"\d{3}", record[CVV_COLUMN]) is not None, "CVV phải 3 chữ số"),
+            (MONTH_PATTERN.match(record["Expires"]) is not None, "Expires phải dạng MM/YYYY"),
+            (MONTH_PATTERN.match(record["Acct Open Date"]) is not None, "Acct Open Date phải dạng MM/YYYY"),
+            (record["Has Chip"] in ("YES", "NO"), "Has Chip phải YES/NO"),
+            (record["Card on Dark Web"] in ("Yes", "No"), "Card on Dark Web phải Yes/No"),
+            (re.fullmatch(r"\$\d+", record["Credit Limit"]) is not None, "Credit Limit phải dạng $<số>"),
+            (all(record[column].isdigit() for column in ("User", "CARD INDEX", "Cards Issued", "Year PIN last Changed")), "cột số phải là số nguyên"),
+        ]
+        problems.append(next((reason for passed, reason in checks if not passed), None))
+    return problems
+
+
 def build_cards_frame(raw: pd.DataFrame, hmac_key: str) -> pd.DataFrame:
     """Giữ nguyên cột và giá trị gốc; PAN thay bằng token HMAC-SHA256 + 6 số đầu + 4 số cuối tại đúng vị trí.
 
