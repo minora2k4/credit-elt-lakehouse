@@ -43,6 +43,7 @@
 **Mục tiêu**
 - **B1:** gom 3 nguồn về **Centralized Data Lakehouse**, đảm bảo đủ, đúng, an toàn và chạy lặp được (idempotent: chạy lại vẫn cho cùng kết quả).
 - **B2:** ETL từ lakehouse sang **MIS**: MIS đọc các bảng gold (preload) bằng SQL để làm báo cáo định kỳ **ngày / tuần / tháng** và dashboard HTML/CSS/JS.
+- **B3:** nạp **dữ liệu thay đổi liên tục** từ **Kafka** (user, thẻ, giao dịch mới; user, thẻ sửa thông tin) vào chính lakehouse của B1, để dashboard MIS của B2 tự cập nhật **gần thời gian thực** (near real-time, độ trễ mục tiêu ≤ 2 phút) mà không phải chạy lại `cc_elt`.
 
 **Câu hỏi nghiệp vụ MIS phải trả lời**
 
@@ -59,6 +60,70 @@
 | Q9 | Chi tiêu theo địa lý; tỉ lệ giao dịch online và nước ngoài? | `geo_spend_monthly` |
 | Q10 | Mức sử dụng hạn mức và tỉ lệ nợ/thu nhập theo phân khúc? | `customer_360`, `card_portfolio` |
 | Q11 | Dữ liệu có đáng tin không: lần nạp gần nhất, kết quả đối soát, rule kiểm tra chất lượng (DQ) nào cảnh báo? | `ops_dq_results`, `ops_ingestion_audit` (bản sao của `lake/ops` trong gold) |
+
+### B3: Dữ liệu thay đổi liên tục (Kafka)
+
+B1 nạp lịch sử **một lần** (backfill); B3 nạp tiếp các thay đổi phát sinh **sau đó** vào cùng bronze → silver → gold. Kafka đóng vai hệ thống nguồn (thực tế là core banking phát sự kiện); một producer giả lập các sự kiện này để demo.
+
+**Sự kiện theo nguồn**
+
+| Nguồn | Topic | Key | Thêm | Sửa | Xoá |
+|---|---|---|---|---|---|
+| Giao dịch | `cc.transactions` | `user` + `card` (giữ thứ tự giao dịch của từng thẻ) | ✔ | ✘ | ✘ |
+| Thẻ | `cc.cards` | `user` + `card_index` | ✔ | ✔ hạn mức, ngày hết hạn, năm đổi PIN, chip, dark web | ✘ |
+| Chủ thẻ | `cc.users` | `user_id` | ✔ | ✔ thu nhập, nợ, FICO, địa chỉ, số thẻ | ✘ |
+
+- Giao dịch đã ghi nhận thì **không sửa, không xoá**; điều chỉnh bằng một giao dịch hoàn tiền (số tiền âm), đúng như dữ liệu nguồn đang có.
+- Thẻ và chủ thẻ **không xoá cứng** để giữ lịch sử giao dịch đã gắn với chúng.
+- Nguồn không có ID chủ thẻ, nên user mới nhận `user_id` nối tiếp vị trí cuối của `sd254_users.json` (2000, 2001, …).
+
+**Định dạng message**: value là JSON `{op, event_ts, data}`; `op` là `c` (thêm) hoặc `u` (sửa); `data` là **bản ghi đầy đủ** sau thay đổi, giữ đúng tên cột và định dạng của file nguồn (ví dụ `Amount = "$134.09"`, có PAN và CVV), để dùng lại phần đọc, kiểm tra và che dữ liệu của B1.
+
+**Kiến trúc B1 + B3** (thiết kế)
+
+![Kiến trúc B1 + B3](docs/diagrams/stream_architecture.svg)
+
+**Dataflow Stream → Lakehouse** (thiết kế)
+
+![DFD Stream to Lakehouse](docs/diagrams/dfd_stream.svg)
+
+**DAG `cc_stream`** (thiết kế)
+
+![DAG cc_stream](docs/diagrams/dags_stream.svg)
+
+**Schema message và bảng thay đổi** (thiết kế)
+
+![Schema stream](docs/diagrams/schema_stream.svg)
+
+**Nguyên tắc**
+
+| Nguyên tắc | Cách làm |
+|---|---|
+| Bảo mật như B1 (mục 2) | CVV bỏ trong bộ nhớ, PAN → `pan_token`, PII mã hoá sang bucket `pii`; dữ liệu nhạy cảm chỉ nằm ở Kafka (vai trò nguồn, như `data/`), không xuống lake |
+| Chạy lặp được | Bảng `*_changes` upsert theo `topic / partition / offset`; offset chỉ commit sau khi ghi Delta thành công, đọc lại message không sinh dòng trùng |
+| Message lỗi không chặn luồng | Message sai định dạng hoặc sai khoá (sửa bản ghi chưa có, thẻ của user chưa có…) chuyển sang topic `cc.dead_letter` và ghi số lượng vào `ops/stream_audit`; không ghi xuống lake vì message thô còn PAN, CVV, PII |
+| Thứ tự nạp | users → cards → transactions trong cùng một lượt, để thẻ mới thấy được user mới, giao dịch mới thấy được thẻ mới |
+| Đối soát | Rule đối soát giữa các tầng (`SR1`, `GR1`, `GR2`) tính cả bảng gốc và `*_changes` |
+| Không ghi đồng thời | `cc_stream` chạy một lần tại một lúc, dùng chung pool `duckdb_warehouse`, bỏ qua lượt chạy khi `cc_elt` đang chạy |
+| Giữ giá trị hiện tại | Chủ thẻ và thẻ theo SCD1: silver chỉ giữ bản mới nhất, gold phản ánh thông tin sau khi sửa |
+| Kiểm tra chất lượng | Thêm rule DQ cho dữ liệu stream (định dạng, key hợp lệ, sửa bản ghi chưa tồn tại…), ghi vào [tests/RULES.md](tests/RULES.md) |
+| Gần thời gian thực | Airflow chạy theo lô nhỏ nên dashboard đổi sau 1–2 phút, không tức thì; thời gian thực thật cần bộ xử lý stream (Flink, Spark Streaming) và kho cho phép nhiều tiến trình ghi, DuckDB không đáp ứng |
+
+**Câu hỏi nghiệp vụ thêm**
+
+| # | Câu hỏi | Bảng gold |
+|---|---|---|
+| Q12 | Mỗi ngày có bao nhiêu user, thẻ, giao dịch mới; bao nhiêu user, thẻ sửa thông tin? | `ops_stream_audit` (bản sao của `lake/ops` trong gold; cột `inserts_written`, `updates_written` theo topic) |
+| Q13 | Dữ liệu trên dashboard mới đến lúc nào: sự kiện cuối cùng vào gold lúc mấy giờ, độ trễ Kafka → gold, còn bao nhiêu message chưa xử lý? | `ops_stream_audit` |
+| Q14 | Sau khi user, thẻ sửa thông tin (thu nhập, FICO, hạn mức), phân khúc và rủi ro tín dụng thay đổi ra sao? | `customer_360`, `card_portfolio` |
+
+Q1–Q11 giữ nguyên câu hỏi, số liệu tự cập nhật theo dữ liệu mới.
+
+**Còn cần chốt**
+
+- Ngày của giao dịch mới: dữ liệu lịch sử dừng ở 02/2020; dùng ngày thật lúc phát sinh sự kiện sẽ tạo khoảng trống 2020 → nay trên biểu đồ xu hướng, nối tiếp sau ngày cuối thì liền mạch nhưng không phải ngày thật.
+- SCD1 hay SCD2 cho chủ thẻ, thẻ: SCD2 giữ được lịch sử thay đổi (ví dụ thu nhập trước và sau), đổi lại silver, gold phức tạp hơn.
+
 ## 6. Workflow:
 ### Taskflow:
 ![Taskflow](docs/diagrams/taskflow.svg)
