@@ -28,7 +28,7 @@ LOG_RETENTION_DAYS: int = 30
 def cc_maintenance() -> None:
     """Delta trên RustFS không có khoá ghi: khi cc_elt đang chạy thì bỏ qua phần lake, chỉ dọn log; lượt cc_stream đang chạy thì chờ xong.
 
-    cc_stream chạy mỗi phút nhưng tự bỏ qua khi thấy cc_maintenance đang chạy, nên chỉ cần chờ lượt hiện tại.
+    cc_stream chạy mỗi 30 giây nhưng tự bỏ qua khi thấy cc_maintenance đang chạy, nên chỉ cần chờ lượt hiện tại.
     """
 
     @task

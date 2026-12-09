@@ -9,8 +9,10 @@ import csv
 import json
 import random
 import time
-from datetime import date, datetime, timezone
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import duckdb
 from airflow.sdk import Variable
@@ -39,6 +41,19 @@ CITIES: dict[str, tuple[str, str, str, str]] = {  # bang → (thành phố, zip,
     "IL": ("Chicago", "60601", "41.88", "-87.62"),
 }
 REFERENCE_YEAR: int = 2020  # dữ liệu nguồn tính tuổi theo năm 2020 (rule SU1)
+# ngày cuối của dữ liệu nguồn (giao dịch không đến từ Kafka) và ngày giao dịch mới nhất
+SIMULATION_DATE_SQL: str = """
+    SELECT max(txn_date) FILTER (WHERE NOT from_kafka), max(txn_date) FROM silver.fct_transactions
+"""
+REPORT_ZONE: ZoneInfo = ZoneInfo("Asia/Ho_Chi_Minh")
+# bộ sinh tải (lệnh load)
+LOAD_TICK_SECONDS: float = 0.2
+LOAD_PROGRESS_SECONDS: float = 10.0
+LOAD_PER_MINUTE: dict[str, float] = {"users": 2, "cards": 4, "updates": 6}  # user mới (kèm thẻ), thẻ mới, lần sửa mỗi phút
+LOAD_FRAUD_RATE: float = 0.001
+LOAD_ERROR_RATE: float = 0.016
+LOAD_MCC: list[int] = [5411, 5812, 5541, 5310, 4829, 5912, 5300, 5814, 4121, 5499, 5311, 7538]
+CARD_ACTIVATION_SECONDS: float = 120.0  # thẻ mới chờ vào lake trước khi có giao dịch
 
 
 # ---------- Trạng thái hiện tại: file nguồn + sự kiện đã có trên topic ----------
@@ -96,11 +111,11 @@ def current_cards() -> dict[tuple[int, int], dict]:
     return cards
 
 
-def last_data_date() -> date:
-    """Ngày dữ liệu cuối trong gold, để giao dịch mới nối tiếp dữ liệu lịch sử (thử lại khi dbt đang ghi warehouse).
+def simulation_date() -> date:
+    """Ngày cho giao dịch mới: ngày sau ngày cuối của dữ liệu nguồn, hoặc ngày Kafka mới nhất nếu đã đi xa hơn.
 
     Returns:
-        Ngày cuối có giao dịch.
+        Ngày dùng cho giao dịch mới.
 
     Raises:
         RuntimeError: Khi không đọc được warehouse.
@@ -112,9 +127,10 @@ def last_data_date() -> date:
             time.sleep(2)  # dbt đang ghi
             continue
         try:
-            return connection.sql("SELECT max(txn_date) FROM gold.agg_txn_daily").fetchone()[0]
+            source_end, last_date = connection.sql(SIMULATION_DATE_SQL).fetchone()
         finally:
             connection.close()
+        return max(source_end + timedelta(days=1), last_date)
     raise RuntimeError("Warehouse đang bận, chạy lại hoặc truyền --date YYYY-MM-DD")
 
 
@@ -257,21 +273,51 @@ def cmd_new_card(args: argparse.Namespace) -> tuple[int, int]:
         raise SystemExit(f"Không có user {args.user}")
     cards = current_cards()
     card_index = max([index for (owner, index) in cards if owner == args.user], default=-1) + 1
-    brand = args.brand or random.choice(BRANDS)
-    opened = date(REFERENCE_YEAR - random.randint(1, 5), random.randint(1, 12), 1)  # mở trước ngày dữ liệu cuối, để giao dịch nằm trong hạn thẻ (ST3)
-    record = {
-        "User": str(args.user), "CARD INDEX": str(card_index), "Card Brand": brand, "Card Type": args.type or random.choice(CARD_TYPES),
-        "Card Number": pan_for(brand), "Expires": f"{opened.month:02d}/{opened.year + 6}", "CVV": f"{random.randint(0, 999):03d}",
-        "Has Chip": args.chip or "YES", "Cards Issued": "1", "Credit Limit": money(args.limit or random.randint(5, 30) * 1000),
-        "Acct Open Date": f"{opened.month:02d}/{opened.year}", "Year PIN last Changed": str(opened.year), "Card on Dark Web": "No",
-    }
+    record = card_record(args.user, card_index, args.brand, args.type, args.chip, args.limit)
     send("cards", [(OP_CREATE, {"User": args.user, "CARD INDEX": card_index}, record)])
     # core banking cập nhật luôn số thẻ của chủ thẻ
-    owner = dict(users[args.user])
-    owner["Num Credit Cards"] = str(int(owner["Num Credit Cards"]) + 1)
-    send("users", [(OP_UPDATE, {"user": args.user}, owner)])
-    print(f"Đã thêm thẻ {args.user}-{card_index}: {brand} {record['Card Type']}, hạn mức {record['Credit Limit']}")
+    send("users", [(OP_UPDATE, {"user": args.user}, with_one_more_card(users[args.user]))])
+    print(f"Đã thêm thẻ {args.user}-{card_index}: {record['Card Brand']} {record['Card Type']}, hạn mức {record['Credit Limit']}")
     return args.user, card_index
+
+
+def card_record(user_id: int, card_index: int, brand: str | None = None, card_type: str | None = None, chip: str | None = None,
+                limit: int | None = None) -> dict:
+    """Bản ghi thẻ mới đủ cột như cards.csv (kèm PAN, CVV giả như nguồn); giá trị bỏ trống thì ngẫu nhiên.
+
+    Args:
+        user_id: user của chủ thẻ.
+        card_index: CARD INDEX của thẻ.
+        brand: Hãng thẻ.
+        card_type: Loại thẻ.
+        chip: ``YES`` hoặc ``NO``.
+        limit: Hạn mức (USD).
+
+    Returns:
+        Bản ghi thẻ.
+    """
+    brand = brand or random.choice(BRANDS)
+    opened = date(REFERENCE_YEAR - random.randint(1, 5), random.randint(1, 12), 1)  # mở trước ngày mô phỏng, hạn 6 năm: giao dịch nằm trong hạn thẻ (ST3)
+    return {
+        "User": str(user_id), "CARD INDEX": str(card_index), "Card Brand": brand, "Card Type": card_type or random.choice(CARD_TYPES),
+        "Card Number": pan_for(brand), "Expires": f"{opened.month:02d}/{opened.year + 6}", "CVV": f"{random.randint(0, 999):03d}",
+        "Has Chip": chip or "YES", "Cards Issued": "1", "Credit Limit": money(limit or random.randint(5, 30) * 1000),
+        "Acct Open Date": f"{opened.month:02d}/{opened.year}", "Year PIN last Changed": str(opened.year), "Card on Dark Web": "No",
+    }
+
+
+def with_one_more_card(owner: dict) -> dict:
+    """Bản ghi chủ thẻ sau khi có thêm một thẻ (core banking tăng ``Num Credit Cards``).
+
+    Args:
+        owner: Bản ghi hiện tại của chủ thẻ.
+
+    Returns:
+        Bản ghi mới (bản sao).
+    """
+    record = dict(owner)
+    record["Num Credit Cards"] = str(int(record["Num Credit Cards"]) + 1)
+    return record
 
 
 def cmd_update_card(args: argparse.Namespace) -> None:
@@ -330,7 +376,7 @@ def transaction_record(owner: dict, user_id: int, card_index: int, txn_date: dat
 
 
 def cmd_txn(args: argparse.Namespace) -> None:
-    """Thêm ``--count`` giao dịch cho một thẻ, mặc định vào ngày dữ liệu cuối để nối tiếp biểu đồ xu hướng.
+    """Thêm ``--count`` giao dịch cho một thẻ, mặc định vào ngày mô phỏng hiện tại (sau ngày cuối của dữ liệu nguồn).
 
     Args:
         args: Tham số dòng lệnh của ``txn``.
@@ -339,7 +385,7 @@ def cmd_txn(args: argparse.Namespace) -> None:
     cards = current_cards()
     if (args.user, args.card) not in cards:
         raise SystemExit(f"Không có thẻ {args.user}-{args.card}")
-    txn_date = date.fromisoformat(args.date) if args.date else last_data_date()
+    txn_date = date.fromisoformat(args.date) if args.date else simulation_date()
     events = []
     for _ in range(args.count):
         record = transaction_record(users[args.user], args.user, args.card, txn_date, args)
@@ -372,7 +418,7 @@ def cmd_bad(args: argparse.Namespace) -> None:
         args: Tham số dòng lệnh của ``bad``.
     """
     users = current_users()
-    txn_date = date.fromisoformat(args.date) if args.date else last_data_date()
+    txn_date = date.fromisoformat(args.date) if args.date else simulation_date()
     base = argparse.Namespace(amount=12.5, channel="Chip", time="10:00", mcc=5411, error=None, fraud=False)
     bad_amount = transaction_record(users[0], 0, 0, txn_date, base)
     bad_amount["Amount"] = "12.50 USD"
@@ -380,6 +426,159 @@ def cmd_bad(args: argparse.Namespace) -> None:
     missing_user = max(users) + 1000
     send("users", [(OP_UPDATE, {"user": missing_user}, dict(users[0]))])
     print(f"Đã gửi 2 message lỗi (tiền sai định dạng; sửa user {missing_user} chưa có): sẽ sang cc.dead_letter, không vào lake")
+
+
+# ---------- Sinh tải liên tục ----------
+
+@dataclass
+class LoadStats:
+    """Số sự kiện bộ sinh tải đã gửi; ``sent`` = các mốc (lúc broker xác nhận, số giao dịch cộng dồn) để đo độ trễ."""
+
+    started_at: float
+    transactions: int = 0
+    users: int = 0
+    cards: int = 0
+    updates: int = 0
+    sent: list[tuple[float, int]] = field(default_factory=list)
+
+
+def card_is_open(record: dict, day: date) -> bool:
+    """Thẻ đã mở và chưa hết hạn vào ngày ``day`` (để giao dịch giả không vi phạm ST3).
+
+    Args:
+        record: Bản ghi thẻ như cards.csv.
+        day: Ngày giao dịch.
+
+    Returns:
+        True nếu thẻ dùng được.
+    """
+    open_month, open_year = (int(part) for part in record["Acct Open Date"].split("/"))
+    expire_month, expire_year = (int(part) for part in record["Expires"].split("/"))
+    return (open_year, open_month) <= (day.year, day.month) <= (expire_year, expire_month)
+
+
+def load_transaction(owner: dict, user_id: int, card_index: int, moment: datetime) -> dict:
+    """Một giao dịch ngẫu nhiên của thẻ tại thời điểm mô phỏng ``moment``.
+
+    Args:
+        owner: Bản ghi chủ thẻ.
+        user_id: user của chủ thẻ.
+        card_index: CARD INDEX của thẻ.
+        moment: Thời điểm mô phỏng.
+
+    Returns:
+        Bản ghi giao dịch đủ cột như CSV.
+    """
+    options = argparse.Namespace(
+        channel=None, amount=None, time=f"{moment:%H:%M}", mcc=random.choice(LOAD_MCC),
+        error=random.choice(ERROR_TYPES) if random.random() < LOAD_ERROR_RATE else None, fraud=random.random() < LOAD_FRAUD_RATE,
+    )
+    return transaction_record(owner, user_id, card_index, moment.date(), options)
+
+
+def run_load(tps: float, minutes: float, speed: float = 1.0, start_date: date | None = None) -> LoadStats:
+    """Bắn sự kiện liên tục: ``tps`` giao dịch mỗi giây, mỗi phút thêm user, thẻ và sửa thông tin (``LOAD_PER_MINUTE``).
+
+    Đồng hồ mô phỏng bắt đầu ở ``simulation_date()`` lúc giờ hiện tại ở Việt Nam, chạy nhanh gấp ``speed`` lần.
+    Thẻ mới chỉ được dùng sau ``CARD_ACTIVATION_SECONDS`` để giao dịch không đến trước thẻ.
+
+    Args:
+        tps: Số giao dịch mỗi giây.
+        minutes: Thời gian chạy (phút); 0 là tới khi bấm Ctrl+C.
+        speed: Hệ số tua nhanh đồng hồ mô phỏng.
+        start_date: Ngày mô phỏng bắt đầu; bỏ trống thì lấy ``simulation_date()``.
+
+    Returns:
+        Số sự kiện đã gửi và các mốc gửi.
+    """
+    users, cards = current_users(), current_cards()
+    initial_users, initial_cards = list(users), list(cards)  # chỉ sửa bản ghi chắc chắn đã vào lake
+    sim_start = datetime.combine(start_date or simulation_date(), datetime.now(REPORT_ZONE).time().replace(microsecond=0))
+    broker.ensure_topics()
+    producer = broker.create_producer()
+    started = time.monotonic()
+    stats = LoadStats(started_at=time.time())
+    pending_cards: list[tuple[float, tuple[int, int]]] = []  # (giây được dùng, khoá thẻ)
+    usable_day, usable = None, []
+    next_progress = LOAD_PROGRESS_SECONDS
+    try:
+        while minutes <= 0 or time.monotonic() - started < minutes * 60:
+            elapsed = time.monotonic() - started
+            moment = sim_start + timedelta(seconds=elapsed * speed)
+            now = datetime.now(timezone.utc)
+            due = {name: int(rate * elapsed / 60) for name, rate in LOAD_PER_MINUTE.items()}
+            outgoing: dict[str, list[tuple[str, str]]] = {"users": [], "cards": [], "transactions": []}
+
+            # user mới (None, kèm một thẻ) và thẻ mới cho user đã có
+            owners = [None] * (due["users"] - stats.users) + [random.choice(initial_users) for _ in range(due["cards"] - stats.cards)]
+            for owner_id in owners:
+                if owner_id is None:
+                    owner_id = max(users) + 1
+                    users[owner_id] = new_user_record(argparse.Namespace(age=None, gender=None, state=None, city=None, zipcode=None,
+                                                                         income=None, debt=None, fico=None))
+                    outgoing["users"].append(build_message("users", OP_CREATE, {"user": owner_id}, users[owner_id], now))
+                    stats.users += 1
+                else:
+                    stats.cards += 1
+                key = (owner_id, max([index for owner, index in cards if owner == owner_id], default=-1) + 1)
+                cards[key] = card_record(*key)
+                users[owner_id] = with_one_more_card(users[owner_id])
+                outgoing["cards"].append(build_message("cards", OP_CREATE, {"User": key[0], "CARD INDEX": key[1]}, cards[key], now))
+                outgoing["users"].append(build_message("users", OP_UPDATE, {"user": owner_id}, users[owner_id], now))
+                pending_cards.append((elapsed + CARD_ACTIVATION_SECONDS, key))
+
+            # sửa thông tin: luân phiên thu nhập + FICO của user và hạn mức thẻ
+            for number in range(stats.updates, due["updates"]):
+                if number % 2 == 0:
+                    user_id = random.choice(initial_users)
+                    users[user_id] = {**users[user_id], "Yearly Income - Person": money(random.randint(25, 200) * 1000),
+                                      "FICO Score": str(random.randint(580, 840))}
+                    outgoing["users"].append(build_message("users", OP_UPDATE, {"user": user_id}, users[user_id], now))
+                else:
+                    key = random.choice(initial_cards)
+                    cards[key] = {**cards[key], "Credit Limit": money(random.randint(5, 40) * 1000)}
+                    outgoing["cards"].append(build_message("cards", OP_UPDATE, {"User": key[0], "CARD INDEX": key[1]}, cards[key], now))
+                stats.updates += 1
+
+            # thẻ dùng được: tính lại khi sang ngày mô phỏng mới, thêm thẻ mới đã qua thời gian kích hoạt
+            if moment.date() != usable_day:
+                usable_day = moment.date()
+                waiting = {key for _, key in pending_cards}
+                usable = [key for key, record in cards.items() if key[0] in users and key not in waiting and card_is_open(record, usable_day)]
+            while pending_cards and pending_cards[0][0] <= elapsed:
+                usable.append(pending_cards.pop(0)[1])
+
+            for _ in range(int(tps * elapsed) - stats.transactions):
+                user_id, card_index = random.choice(usable)
+                record = load_transaction(users[user_id], user_id, card_index, moment)
+                outgoing["transactions"].append(build_message("transactions", OP_CREATE, {"User": user_id, "Card": card_index}, record, now))
+                stats.transactions += 1
+
+            for source, messages in outgoing.items():  # users → cards → transactions, giống thứ tự nạp
+                if messages:
+                    broker.send_all(producer, STREAM["topics"][source], messages)
+            stats.sent.append((time.time(), stats.transactions))
+            if elapsed >= next_progress:
+                next_progress += LOAD_PROGRESS_SECONDS
+                print(f"[{elapsed:5.0f}s] giờ mô phỏng {moment:%d/%m/%Y %H:%M} · giao dịch {stats.transactions:,} "
+                      f"· user mới {stats.users} · thẻ mới {stats.users + stats.cards} · sửa {stats.updates}", flush=True)
+            time.sleep(LOAD_TICK_SECONDS)
+    except KeyboardInterrupt:
+        pass
+    return stats
+
+
+def cmd_load(args: argparse.Namespace) -> None:
+    """Sinh tải tới khi hết ``--minutes`` hoặc bấm Ctrl+C, rồi in tổng kết.
+
+    Args:
+        args: Tham số dòng lệnh của ``load``.
+    """
+    print(f"Bắn {args.tps:g} giao dịch/giây (≈ {args.tps * 86400:,.0f}/ngày), đồng hồ mô phỏng x{args.speed:g}. Ctrl+C để dừng.")
+    stats = run_load(args.tps, args.minutes, args.speed, date.fromisoformat(args.date) if args.date else None)
+    elapsed = max(time.time() - stats.started_at, 1e-9)
+    print(f"Đã gửi {stats.transactions:,} giao dịch ({stats.transactions / elapsed:,.1f}/s), {stats.users} user mới, "
+          f"{stats.users + stats.cards} thẻ mới, {stats.updates} lần sửa")
 
 
 def mask(text: str) -> str:
@@ -471,7 +670,7 @@ def build_parser() -> argparse.ArgumentParser:
     update_card.add_argument("--chip", choices=["YES", "NO"])
     update_card.set_defaults(handler=cmd_update_card)
 
-    txn = commands.add_parser("txn", help="thêm giao dịch (mặc định vào ngày dữ liệu cuối)")
+    txn = commands.add_parser("txn", help="thêm giao dịch (mặc định vào ngày mô phỏng: sau ngày cuối của dữ liệu nguồn)")
     txn.add_argument("--user", type=int, required=True)
     txn.add_argument("--card", type=int, required=True)
     txn.add_argument("--count", type=int, default=1)
@@ -488,6 +687,13 @@ def build_parser() -> argparse.ArgumentParser:
     demo.add_argument("--count", type=int, default=20)
     demo.add_argument("--date", help="YYYY-MM-DD")
     demo.set_defaults(handler=cmd_demo)
+
+    load = commands.add_parser("load", help="bắn liên tục: giao dịch đều mỗi giây, thêm user, thẻ, sửa thông tin mỗi phút")
+    load.add_argument("--tps", type=float, default=50, help="số giao dịch mỗi giây (50/s ≈ 4,3 triệu/ngày)")
+    load.add_argument("--minutes", type=float, default=0, help="thời gian chạy (phút); 0 là tới khi bấm Ctrl+C")
+    load.add_argument("--speed", type=float, default=1, help="tua nhanh đồng hồ mô phỏng (60: 1 phút thật = 1 giờ)")
+    load.add_argument("--date", help="ngày mô phỏng bắt đầu YYYY-MM-DD (mặc định: sau ngày cuối của dữ liệu nguồn)")
+    load.set_defaults(handler=cmd_load)
 
     bad = commands.add_parser("bad", help="gửi 2 message lỗi để thấy dead letter")
     bad.add_argument("--date", help="YYYY-MM-DD")

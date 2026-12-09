@@ -1,9 +1,18 @@
 -- KPI theo ngày: dựng từ lịch đến as_of_date, ngày không có giao dịch có số đếm 0 và tỉ lệ rỗng.
 -- Tính thẳng từ fct_transactions; so sánh: kỳ trước (ngày hôm trước) và cùng kỳ năm trước (cùng ngày-tháng, 29/2 thì rỗng).
+-- Incremental: chỉ ghi lại các ngày từ ngày có giao dịch mới (macro refresh_from); ngày trước đó lấy từ bảng để tính cột so sánh.
+{{ config(materialized='incremental', unique_key='period_start', incremental_strategy='delete+insert', on_schema_change='fail') }}
+
 with as_of as (
     select as_of_date, date_trunc('year', first_txn_date)::date as first_day from {{ ref('ref_as_of') }}
 ),
 
+{% if is_incremental() -%}
+refresh as (
+    select {{ refresh_from('txn_date', 'period_start') }} as from_period
+),
+
+{% endif -%}
 days as (
     select unnest(generate_series(first_day, as_of_date, interval 1 day))::date as period_start
     from as_of
@@ -19,9 +28,18 @@ calendar as (
 ),
 
 daily as (
-    select txn_date as period_start, {{ kpi_measures() }}
+    select txn_date as period_start, {{ kpi_measures() }}, max(loaded_at) as loaded_at
     from {{ ref('fct_transactions') }}
+    {% if is_incremental() -%}
+    where txn_date >= (select from_period from refresh)
+    {% endif -%}
     group by txn_date
+    {% if is_incremental() -%}
+    union all by name
+    select period_start, {{ kpi_columns() }}
+    from {{ this }}
+    where period_start < (select from_period from refresh) and txn_cnt > 0
+    {% endif -%}
 ),
 
 base as (
@@ -39,7 +57,8 @@ base as (
         daily.foreign_rate,
         daily.fraud_rate,
         daily.fraud_amount_rate,
-        daily.error_rate
+        daily.error_rate,
+        daily.loaded_at
     from calendar
     left join daily using (period_start)
 ),
@@ -75,10 +94,14 @@ select
     {{ pct_change('cur.active_users', 'cur.previous_active_users') }} as active_users_dod,
     {{ pct_change('cur.txn_cnt', 'last_year.txn_cnt') }} as txn_cnt_yoy,
     {{ pct_change('cur.net_amount', 'last_year.net_amount') }} as net_amount_yoy,
-    {{ pct_change('cur.active_users', 'last_year.active_users') }} as active_users_yoy
+    {{ pct_change('cur.active_users', 'last_year.active_users') }} as active_users_yoy,
+    cur.loaded_at
 from with_previous as cur
 left join base as last_year
     on last_year.year_number = cur.year_number - 1
     and last_year.month_number = cur.month_number
     and last_year.day_number = cur.day_number
+{% if is_incremental() -%}
+where cur.period_start >= (select from_period from refresh)
+{% endif -%}
 order by cur.period_start

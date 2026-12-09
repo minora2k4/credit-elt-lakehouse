@@ -1,4 +1,4 @@
-"""cc_stream: luồng B3, mỗi phút nạp sự kiện thay đổi từ Kafka vào bronze (``*_changes``), rồi dựng lại silver, gold để MIS cập nhật gần thời gian thực."""
+"""cc_stream: luồng B3, mỗi 30 giây nạp sự kiện Kafka vào bronze (``*_changes``), rồi dựng silver, gold (incremental) để MIS cập nhật gần thời gian thực."""
 
 import os
 from collections.abc import Callable
@@ -25,7 +25,11 @@ DBT_ENV: dict[str, str] = {
     "WAREHOUSE_PATH": "{{ var.value.warehouse_path }}",
 }
 DBT_RESULTS_FILE: str = f"{DBT_PROJECT_DIR}/target/dbt/run_results.json"
-DBT_COMMAND: str = f"cd {DBT_PROJECT_DIR} && {DBT_EXECUTABLE} {{command}} --profiles-dir {DBT_PROJECT_DIR} --select tag:{{tag}}"
+# biến stream: test silver chỉ xét giao dịch chưa lên gold; mọi lệnh truyền cùng biến để dbt không phải parse lại project
+DBT_COMMAND: str = f"cd {DBT_PROJECT_DIR} && {DBT_EXECUTABLE} {{command}} --profiles-dir {DBT_PROJECT_DIR} --vars '{{{{stream: true}}}}'"
+# xoá kết quả cũ trước khi build để check_silver không đọc nhầm kết quả của lượt trước
+DBT_SILVER_COMMAND: str = f"rm -f {DBT_RESULTS_FILE} && " + DBT_COMMAND.format(command="build --select tag:silver --exclude-resource-type seed")
+DBT_GOLD_COMMAND: str = DBT_COMMAND.format(command="run --select tag:gold")
 
 
 def fail_fast_on_dq(function: Callable) -> Callable:
@@ -59,32 +63,30 @@ def current_batch_id() -> str:
     return get_current_context()["run_id"]
 
 
-def dbt_task(task_id: str, command: str, tag: str, retries: int) -> BashOperator:
-    """Một lệnh dbt cho cả tầng (một tiến trình dbt thay vì mỗi model một task như cc_elt, để lượt chạy ngắn).
+def dbt_task(task_id: str, command: str) -> BashOperator:
+    """Một lệnh dbt cho cả tầng (một tiến trình thay vì mỗi model một task như cc_elt, để lượt chạy ngắn).
 
     Args:
         task_id: Tên task.
-        command: ``run`` hoặc ``test``.
-        tag: Tag dbt chọn model (``silver`` hoặc ``gold``).
-        retries: Số lần chạy lại (MIS đang đọc đúng lúc dbt mở warehouse để ghi thì dbt lỗi khoá file, chạy lại là qua).
+        command: Lệnh shell chạy dbt.
 
     Returns:
-        Task dbt.
+        Task dbt; chạy lại 2 lần khi trùng lúc MIS đang mở warehouse (lỗi khoá file).
     """
     return BashOperator(
         task_id=task_id,
-        bash_command=DBT_COMMAND.format(command=command, tag=tag),
+        bash_command=command,
         env=DBT_ENV,
         append_env=True,
         pool=DBT_POOL,
-        retries=retries,
-        retry_delay=timedelta(seconds=10),
+        retries=2,
+        retry_delay=timedelta(seconds=5),
     )
 
 
 @dag(
     dag_id="cc_stream",
-    schedule=timedelta(minutes=1),
+    schedule=timedelta(seconds=30),
     start_date=datetime(2026, 1, 1),
     catchup=False,
     max_active_runs=1,
@@ -93,7 +95,7 @@ def dbt_task(task_id: str, command: str, tag: str, retries: int) -> BashOperator
     tags=["b3", "stream", "lakehouse"],
 )
 def cc_stream() -> None:
-    """Không có sự kiện mới thì dừng sau bước nạp; có thì đối soát Kafka → bronze, dựng silver (fct incremental), test, dựng gold, chép ops cho MIS."""
+    """Không có sự kiện mới thì dừng sau bước nạp; có thì dựng silver kèm test, đối soát, dựng gold (incremental), chép ops cho MIS, gom file nhỏ."""
 
     @task.short_circuit
     def check_lake_idle() -> bool:
@@ -103,54 +105,20 @@ def cc_stream() -> None:
         print(f"DAG đang ghi lake: {busy or 'không'}")
         return not busy
 
-    @task
-    def ensure_topics_and_tables() -> None:
-        from src.stream import broker, consume
-
-        broker.ensure_topics()
-        consume.ensure_change_tables()
-
-    @task
-    @fail_fast_on_dq
-    def ingest_user_events() -> dict:
-        from src.stream import consume
-
-        return consume.ingest_events("users", current_batch_id())
-
-    @task
-    @fail_fast_on_dq
-    def ingest_card_events() -> dict:
-        from src.stream import consume
-
-        return consume.ingest_events("cards", current_batch_id())
-
-    @task
-    @fail_fast_on_dq
-    def ingest_txn_events() -> dict:
-        from src.stream import consume
-
-        return consume.ingest_events("transactions", current_batch_id())
-
     @task.short_circuit
-    def has_new_events() -> bool:
-        # So mốc nạp của *_changes với silver: cũng bắt được lượt trước đã nạp xong nhưng dbt lỗi
-        from src.stream import consume
-
-        return consume.has_pending_changes()
-
-    @task
     @fail_fast_on_dq
-    def dq_stream() -> None:
+    def ingest_events() -> bool:
+        # một tiến trình nạp users → cards → transactions rồi đối soát KR1; không có thay đổi mới thì các task sau bị skipped
         from src.stream import consume
 
-        consume.dq_stream(current_batch_id())
+        return consume.run_batch(current_batch_id())
 
     @task(trigger_rule="all_done")
     @fail_fast_on_dq
     def check_silver() -> None:
         from src.elt.transform import check_silver as silver_checks
 
-        silver_checks.run(current_batch_id())
+        silver_checks.run(current_batch_id(), stream=True)
 
     @task(trigger_rule="all_done", pool=DBT_POOL)
     @fail_fast_on_dq
@@ -165,28 +133,19 @@ def cc_stream() -> None:
 
         gold_checks.publish_ops()
 
-    clear_dbt_results = BashOperator(task_id="clear_dbt_results", bash_command=f"rm -f {DBT_RESULTS_FILE}")
-    dbt_silver = dbt_task("dbt_silver", "run", "silver", retries=2)
-    dbt_test = dbt_task("dbt_test", "test", "silver", retries=0)
-    dbt_gold = dbt_task("dbt_gold", "run", "gold", retries=2)
+    @task
+    def compact_small_files() -> None:
+        # sau publish_ops nên không làm chậm dashboard; mỗi lượt thêm một file nhỏ vào mỗi bảng, đủ 100 file nhỏ thì gom
+        from src.elt.load import storage
+        from src.elt.load.config import STREAM_TABLES
 
-    # Thứ tự nạp users → cards → transactions: thẻ mới thấy user mới, giao dịch mới thấy thẻ mới. Các task ghi lake chạy lần lượt
-    (
-        check_lake_idle()
-        >> ensure_topics_and_tables()
-        >> ingest_user_events()
-        >> ingest_card_events()
-        >> ingest_txn_events()
-        >> has_new_events()
-        >> dq_stream()
-        >> clear_dbt_results
-        >> dbt_silver
-        >> dbt_test
-        >> check_silver()
-        >> dbt_gold
-        >> check_gold()
-        >> publish_ops()
-    )
+        print(f"Đã gom: {storage.compact_small_files(STREAM_TABLES) or 'chưa bảng nào đủ file nhỏ'}")
+
+    dbt_silver = dbt_task("dbt_silver", DBT_SILVER_COMMAND)
+    dbt_gold = dbt_task("dbt_gold", DBT_GOLD_COMMAND)
+
+    # các task ghi lake, warehouse chạy lần lượt
+    check_lake_idle() >> ingest_events() >> dbt_silver >> check_silver() >> dbt_gold >> check_gold() >> publish_ops() >> compact_small_files()
 
 
 cc_stream()

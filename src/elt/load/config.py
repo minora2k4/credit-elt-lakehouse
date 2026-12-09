@@ -352,3 +352,9 @@ LAKE_TABLES: dict[str, str] = {
     TRANSACTIONS_CHANGES_URI: LAKE_CONN_ID,
     STREAM_AUDIT_URI: LAKE_CONN_ID,
 }
+# Bảng cc_stream ghi mỗi lượt (mỗi lượt thêm một file nhỏ): cc_stream tự gom file nhỏ (storage.compact_small_files)
+STREAM_TABLES: dict[str, str] = {
+    uri: LAKE_TABLES[uri]
+    for uri in [USERS_CHANGES_URI, USERS_PII_CHANGES_URI, CARDS_CHANGES_URI, TRANSACTIONS_CHANGES_URI,
+                STREAM_AUDIT_URI, DQ_RESULTS_URI, INGESTION_AUDIT_URI]
+}

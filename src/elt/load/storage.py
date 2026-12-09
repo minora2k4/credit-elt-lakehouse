@@ -18,6 +18,9 @@ DEFAULT_MEMORY_LIMIT: str = "512MB"
 DEFAULT_THREADS: int = 2
 SPILL_DIRECTORY: str = "/tmp/duckdb_spill"
 VACUUM_RETENTION_HOURS: int = 168  # giữ 7 ngày time travel
+SMALL_FILE_BYTES: int = 32 * 1024 * 1024  # file nhỏ hơn mức này mới được gom; file đã đủ lớn không bị ghi lại
+COMPACT_MIN_SMALL_FILES: int = 100  # bảng của cc_stream: đủ 100 file nhỏ thì gom (khoảng 50 phút ở nhịp 30 giây)
+STREAM_VACUUM_RETENTION_HOURS: int = 1  # chỉ cc_stream đọc, ghi các bảng này và chạy tuần tự, nên giữ file cũ 1 giờ là đủ
 SECONDS_PER_DAY: int = 86400
 WRITER_PROPERTIES: WriterProperties = WriterProperties(compression="ZSTD")
 BUCKET_SECRETS: list[tuple[str, str, str]] = [
@@ -101,13 +104,16 @@ def insert_new_rows(uri: str, data: pa.Table, keys: list[str], conn_id: str = LA
     return int(metrics["num_target_rows_inserted"])
 
 
-def open_lake_tables() -> Iterator[tuple[str, DeltaTable]]:
-    """Mở lần lượt các bảng Delta trong ``LAKE_TABLES``; bảng chưa có thì bỏ qua.
+def open_lake_tables(tables: dict[str, str] | None = None) -> Iterator[tuple[str, DeltaTable]]:
+    """Mở lần lượt các bảng Delta; bảng chưa có thì bỏ qua.
+
+    Args:
+        tables: URI → Connection của bucket; mặc định ``LAKE_TABLES``.
 
     Yields:
         (URI, bảng Delta).
     """
-    for uri, conn_id in LAKE_TABLES.items():
+    for uri, conn_id in (LAKE_TABLES if tables is None else tables).items():
         options = get_storage_options(conn_id)
         if not DeltaTable.is_deltatable(uri, storage_options=options):
             log.warning("Chưa có bảng %s, bỏ qua", uri)
@@ -141,6 +147,31 @@ def vacuum_tables() -> int:
         log.info("vacuum %s: xoá %s file", uri, len(files))
         deleted += len(files)
     return deleted
+
+
+def compact_small_files(tables: dict[str, str], min_files: int = COMPACT_MIN_SMALL_FILES) -> dict[str, int]:
+    """Bảng nào có từ ``min_files`` file nhỏ trở lên thì gom lại và xoá file cũ (dữ liệu không đổi).
+
+    Mỗi lượt cc_stream thêm một file nhỏ vào mỗi bảng nó ghi; để tích tụ thì đọc chậm dần
+    (đo trên RustFS: 557 file đọc cả bảng 0,77 giây, gom còn 1 file thì 0,09 giây).
+
+    Args:
+        tables: URI → Connection của bucket.
+        min_files: Số file nhỏ tối thiểu để gom.
+
+    Returns:
+        URI → số file nhỏ trước khi gom, chỉ gồm các bảng đã gom.
+    """
+    compacted = {}
+    for uri, table in open_lake_tables(tables):
+        small_files = sum(size < SMALL_FILE_BYTES for size in pa.table(table.get_add_actions(flatten=True))["size_bytes"].to_pylist())
+        if small_files < min_files:
+            continue
+        table.optimize.compact(target_size=SMALL_FILE_BYTES, writer_properties=WRITER_PROPERTIES)
+        table.vacuum(retention_hours=STREAM_VACUUM_RETENTION_HOURS, dry_run=False, enforce_retention_duration=False)
+        log.info("gom %s file nhỏ của %s", small_files, uri)
+        compacted[uri] = small_files
+    return compacted
 
 
 def delete_old_files(folder: Path, max_age_days: int) -> int:

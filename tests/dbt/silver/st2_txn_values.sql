@@ -2,7 +2,8 @@
 
 select txn_key
 from {{ ref('fct_transactions') }}
-where txn_date < date '1991-01-01'
+where {{ unpublished_transactions() }} and (
+    txn_date < date '1991-01-01'
     or abs(amount_usd) > 100000
     or (is_online and (merchant_state_code is not null or merchant_country is not null or merchant_zip is not null))
     or (channel = 'Online' and not is_online)
@@ -16,3 +17,4 @@ where txn_date < date '1991-01-01'
         ['Insufficient Balance', 'Bad PIN', 'Technical Glitch', 'Bad Card Number', 'Bad CVV', 'Bad Expiration', 'Bad Zipcode'],
         error_list
     )
+)

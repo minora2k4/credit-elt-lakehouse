@@ -189,7 +189,9 @@ def read_batch(consumer: Consumer, topic: str, max_messages: int, timeout: float
     pending = {assignment.partition for assignment in assignments}
     messages = []
     while pending and len(messages) < max_messages:
-        chunk = consumer.consume(num_messages=min(CONSUME_CHUNK, max_messages - len(messages)), timeout=timeout)
+        # xin đúng số message còn lại tới high watermark: consume() chờ đủ số yêu cầu hoặc hết timeout
+        remaining = sum(ranges[partition].high - ranges[partition].next for partition in pending)
+        chunk = consumer.consume(num_messages=min(CONSUME_CHUNK, max_messages - len(messages), remaining), timeout=timeout)
         if not chunk:
             break
         for message in chunk:

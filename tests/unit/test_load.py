@@ -122,6 +122,20 @@ def test_compact_and_vacuum_keep_data(tmp_path: Path, monkeypatch: pytest.Monkey
     assert sorted(DeltaTable(uri).to_pyarrow_table()["id"].to_pylist()) == [0, 1, 2]
 
 
+def test_compact_small_files_only_touches_tables_with_many_small_files(tmp_path: Path) -> None:
+    busy, quiet = str(tmp_path / "busy"), str(tmp_path / "quiet")
+    for row_id in range(4):
+        storage.insert_new_rows(busy, make_table([{"id": row_id, "value": "v"}]), ["id"])  # như cc_stream: mỗi lượt một file nhỏ
+    storage.insert_new_rows(quiet, make_table([{"id": 0, "value": "v"}]), ["id"])
+    tables = {busy: "rustfs_lake", quiet: "rustfs_lake", str(tmp_path / "missing"): "rustfs_lake"}
+
+    assert storage.compact_small_files(tables, min_files=3) == {busy: 4}
+    assert len(DeltaTable(busy).file_uris()) == 1
+    assert len(DeltaTable(quiet).file_uris()) == 1
+    assert sorted(DeltaTable(busy).to_pyarrow_table()["id"].to_pylist()) == [0, 1, 2, 3]
+    assert storage.compact_small_files(tables, min_files=3) == {}  # đã gom: lượt sau không làm gì
+
+
 def test_delete_old_files_keeps_recent_files(tmp_path: Path) -> None:
     old_dir = tmp_path / "dag_id=x" / "run_id=old"
     old_dir.mkdir(parents=True)

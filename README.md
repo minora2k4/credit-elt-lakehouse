@@ -43,7 +43,7 @@
 **Mục tiêu**
 - **B1:** gom 3 nguồn về **Centralized Data Lakehouse**, đảm bảo đủ, đúng, an toàn và chạy lặp được (idempotent: chạy lại vẫn cho cùng kết quả).
 - **B2:** ETL từ lakehouse sang **MIS**: MIS đọc các bảng gold (preload) bằng SQL để làm báo cáo định kỳ **ngày / tuần / tháng** và dashboard HTML/CSS/JS.
-- **B3:** nạp **dữ liệu thay đổi liên tục** từ **Kafka** (user, thẻ, giao dịch mới; user, thẻ sửa thông tin) vào chính lakehouse của B1, để dashboard MIS của B2 tự cập nhật **gần thời gian thực** (near real-time, độ trễ mục tiêu ≤ 3 phút: chờ tối đa một lượt `cc_stream` đang chạy cộng thời gian một lượt, khoảng 1,5 phút) mà không phải chạy lại `cc_elt`.
+- **B3:** nạp **dữ liệu thay đổi liên tục** từ **Kafka** (user, thẻ, giao dịch mới; user, thẻ sửa thông tin) vào chính lakehouse của B1, để dashboard MIS của B2 tự cập nhật **gần thời gian thực** (near real-time, độ trễ mục tiêu ≤ 1 phút từ lúc sự kiện vào Kafka tới lúc lên gold) mà không phải chạy lại `cc_elt`.
 
 **Câu hỏi nghiệp vụ MIS phải trả lời**
 
@@ -104,16 +104,28 @@ B1 nạp lịch sử **một lần** (backfill); B3 nạp tiếp các thay đổ
 
 | Nguyên tắc | Cách làm |
 |---|---|
-| Bảo mật như B1 (mục 2) | CVV bỏ trong bộ nhớ, PAN → `pan_token`, PII mã hoá sang bucket `pii`; dữ liệu nhạy cảm chỉ nằm ở Kafka (vai trò nguồn, như `data/`), không xuống lake |
-| Chạy lặp được | Bảng `*_changes` chỉ thêm dòng có `topic / partition / offset` chưa có (MERGE không cập nhật); offset chỉ commit sau khi ghi Delta, dead letter và nhật ký lô; lỗi giữa chừng thì lượt sau đọc lại, offset đã ghi tính là đã nạp, không sinh dòng trùng |
-| Message lỗi không chặn luồng | Message sai định dạng hoặc sai khoá (sửa bản ghi chưa có, thẻ của user chưa có…) chuyển sang topic `cc.dead_letter` và ghi số lượng vào `ops/stream_audit`; không ghi xuống lake vì message thô còn PAN, CVV, PII |
-| Thứ tự nạp | users → cards → transactions trong cùng một lượt, để thẻ mới thấy được user mới, giao dịch mới thấy được thẻ mới. Kafka không giữ thứ tự giữa các topic: thẻ, giao dịch đến trước bản ghi cha được giữ lại chờ tối đa 2 phút (`parent_grace_minutes`) rồi mới chuyển dead letter |
-| Đối soát | Rule đối soát giữa các tầng (`SR1`, `GR1`, `GR2`) tính cả bảng gốc và `*_changes` |
-| Không ghi đồng thời | `cc_stream` chạy một lần tại một lúc, dùng chung pool `duckdb_warehouse`, bỏ qua lượt chạy khi `cc_elt` hoặc `cc_maintenance` đang chạy; `cc_elt`, `cc_maintenance` chờ lượt `cc_stream` đang chạy xong rồi mới ghi lake |
-| Giữ giá trị hiện tại | Chủ thẻ và thẻ theo SCD1: silver lấy bản có offset lớn nhất của mỗi khoá trong bảng gốc ∪ `*_changes` (macro `latest_with_changes`), gold phản ánh thông tin sau khi sửa |
-| Không quét lại 24 triệu dòng | `fct_transactions` là model incremental: `cc_stream` chỉ thêm giao dịch Kafka mới (`txn_key` = md5 của topic, partition, offset), `cc_elt` dựng lại toàn bộ (`--full-refresh`). `dim_user`, `dim_card` nhỏ nên dựng lại cả bảng; gold dựng lại bằng một lệnh `dbt run` |
-| Kiểm tra chất lượng | 4 rule cho stream: K1 định dạng, K2 khoá (warn, message lỗi đã sang dead letter), K3 bảo mật, KR1 đối soát Kafka → bronze (error); phần bản ghi kiểm bằng chính rule của B1 (U1, C1–C4, T1–T2). Xem [tests/RULES.md](tests/RULES.md) |
-| Gần thời gian thực | `cc_stream` chạy mỗi phút; dashboard hỏi `/api/version` theo chu kỳ chọn ở đầu trang (5 giây, 10 giây (mặc định), 30 giây, 1 phút hoặc tắt; lưu trong trình duyệt) và tự tải lại trang đang xem một lần khi `publish_ops` (bước ghi cuối của lượt) chạm file đánh dấu `warehouse.duckdb.published`, không tải lại giữa chừng lúc mới dựng xong silver; số liệu đổi sau khoảng 2–3 phút, không tức thì. Thời gian thực thật cần bộ xử lý stream (Flink, Spark Streaming) và kho cho phép nhiều tiến trình ghi, DuckDB không đáp ứng |
+| Bảo mật như B1 | Che dữ liệu bằng chính code của B1 (CVV bỏ, PAN → `pan_token`, PII sang bucket `pii`); message thô chỉ nằm ở Kafka |
+| Chạy lặp được | `*_changes` chỉ thêm offset chưa có; commit offset sau khi ghi xong; lỗi giữa chừng thì lượt sau đọc lại, không sinh dòng trùng |
+| Message lỗi không chặn luồng | Sai định dạng (K1) hoặc sai khoá (K2) → topic `cc.dead_letter`, không xuống lake |
+| Thứ tự nạp | users → cards → transactions trong một lượt; thẻ, giao dịch đến trước bản ghi cha được giữ lại tối đa 2 phút |
+| Không ghi đồng thời | Một lượt tại một lúc, pool `duckdb_warehouse`; `cc_stream` bỏ qua lượt khi `cc_elt`, `cc_maintenance` đang chạy và ngược lại các DAG đó chờ lượt `cc_stream` xong |
+| Giá trị hiện tại (SCD1) | Silver lấy bản có offset lớn nhất của mỗi khoá trong bảng gốc ∪ `*_changes` |
+| Chỉ xử lý phần mới | `fct_transactions` và 7 bảng gold incremental (chỉ tính lại các kỳ có giao dịch mới); dbt test và SR1 chỉ xét dòng chưa lên gold; `cc_elt` dựng lại toàn bộ |
+| Kiểm tra chất lượng | K1, K2 (warn), K3, KR1 (error) cho message; phần bản ghi dùng lại rule B1 và silver, gold. Xem [tests/RULES.md](tests/RULES.md) |
+| Không để file nhỏ tích tụ | Mỗi lượt thêm một file nhỏ vào mỗi bảng `cc_stream` ghi; task cuối `compact_small_files` gom bảng nào đủ 100 file nhỏ (đo: 557 file đọc 0,77 giây, gom xong 0,09 giây) |
+| Gần thời gian thực | `cc_stream` chạy mỗi 30 giây; dashboard hỏi `/api/version` theo chu kỳ chọn ở đầu trang và tự tải lại khi `publish_ops` ghi xong một lượt |
+
+**Hiệu năng** (`python -m src.stream.bench`, 50 giao dịch/giây ≈ 4,3 triệu/ngày trong 10 phút, kết quả ở `docs/benchmark/`)
+
+| | Trước | Sau |
+|---|---|---|
+| Độ trễ gửi → gold: trung bình / p95 / max | 99,6 / 137 / 150 giây | **38,3 / 51,9 / 57,5 giây** |
+| Gold cập nhật | mỗi 81 giây | mỗi 30 giây |
+| Một lượt `cc_stream` | 79 giây | 27,5 giây |
+| Nạp Kafka / dbt silver + test / dbt gold | 21,5 / 23,0 / 19,4 giây | 4,6 / 6,9 / 7,5 giây |
+| CPU scheduler TB, RAM scheduler max | 94%, 2,0 GB | 104%, 2,1 GB |
+
+Phần còn lại chủ yếu là thời gian khởi động dbt (khoảng 4–5 giây mỗi lệnh). Muốn độ trễ dưới 10 giây cần kiến trúc khác (stream engine + kho OLAP đọc ghi đồng thời).
 
 **Câu hỏi nghiệp vụ thêm**
 
@@ -127,7 +139,7 @@ Q1–Q11 giữ nguyên câu hỏi, số liệu tự cập nhật theo dữ liệ
 
 **Đã chốt**
 
-- Ngày của giao dịch mới: producer mặc định ghi vào **ngày dữ liệu cuối** (02/2020) để biểu đồ xu hướng liền mạch; chọn ngày khác bằng `--date`. `event_ts` vẫn là giờ thật lúc phát sinh, dùng để đo độ trễ.
+- Ngày của giao dịch mới: **ngày mô phỏng** nối tiếp dữ liệu nguồn (từ 29/02/2020, giờ trong ngày theo giờ thật), nên dashboard thấy ngày mới xuất hiện và tăng dần; chọn ngày khác bằng `--date`. `event_ts` là giờ thật, dùng để đo độ trễ.
 - **SCD1** cho chủ thẻ, thẻ: đủ cho câu hỏi Q14 (phân khúc sau khi sửa); lịch sử thay đổi vẫn còn nguyên trong `*_changes` nếu sau này cần SCD2.
 
 ## 6. Workflow:
@@ -158,7 +170,7 @@ Q1–Q11 giữ nguyên câu hỏi, số liệu tự cập nhật theo dữ liệ
 | `cc_elt` | chạy tay | 26 task: kiểm tra điều kiện → nạp 3 nguồn → đối soát → dbt silver → test → kiểm tra silver → dbt gold → kiểm tra gold → chép nhật ký vào gold. Khoảng 7 phút (ước tính) |
 | `cc_source_guard` | Thứ Hai 01:00 | 2 task: so MD5 file nguồn với lần nạp thành công gần nhất; không đổi thì dừng, đổi thì kích hoạt `cc_elt`. Khoảng 11 giây |
 | `cc_maintenance` | ngày 1 hằng tháng 03:00 | 3 task: gom file nhỏ của 12 bảng Delta, xoá file cũ hơn 7 ngày không còn dùng, xoá log Airflow cũ hơn 30 ngày. Bỏ qua phần lake nếu `cc_elt` đang chạy, chờ lượt `cc_stream` đang chạy xong. Khoảng 10 giây |
-| `cc_stream` | mỗi phút | 14 task (B3): nạp sự kiện Kafka users → cards → transactions vào `*_changes`; không có thay đổi mới thì dừng (khoảng 30 giây); có thì đối soát KR1 → dbt silver (fct incremental) → test → kiểm tra silver → dbt gold → kiểm tra gold → chép nhật ký vào gold. Khoảng 2 phút |
+| `cc_stream` | mỗi 30 giây | 8 task (B3): nạp Kafka users → cards → transactions vào `*_changes` và đối soát KR1; không có thay đổi thì dừng; có thì dbt silver (model + test) → kiểm tra silver → dbt gold (incremental) → kiểm tra gold → chép nhật ký → gom file nhỏ. Khoảng 30 giây
 
 - DuckDB chỉ cho một tiến trình ghi, nên mọi task dbt dùng chung một pool Airflow 1 chỗ.
 - Mỗi tầng có rule kiểm tra chất lượng (26 rule: 11 bronze, 8 silver, 3 gold, 4 stream); rule mức `error` không đạt thì DAG dừng. Danh sách đầy đủ: [tests/RULES.md](tests/RULES.md).
@@ -193,7 +205,7 @@ DE-exercise/
 │   ├── cc_elt.py                       # DAG ELT chính: nguồn → bronze → silver → gold
 │   ├── cc_source_guard.py              # DAG kiểm tra file nguồn đổi thì chạy lại cc_elt
 │   ├── cc_maintenance.py               # DAG bảo trì: gom file nhỏ, dọn file cũ của Delta, xoá log cũ
-│   └── cc_stream.py                    # DAG B3 mỗi phút: Kafka → *_changes → silver → gold
+│   └── cc_stream.py                    # DAG B3 mỗi 30 giây: Kafka → *_changes → silver → gold
 ├── data/                               
 │   ├── credit_card_transactions-ibm_v2.csv
 │   ├── sd254_cards.csv
@@ -218,8 +230,10 @@ DE-exercise/
 │       ├── init.sh                     # tạo admin, đăng ký kết nối chỉ đọc "Gold (DuckDB)"
 │       └── superset_config.py         
 ├── docs/
+│   ├── HUONG_DAN_CHAY.md               # lệnh chạy B1, B2, B3 và kịch bản trình bày
 │   ├── images/
 │   │   └── mis_overview.png            # ảnh chụp trang Tổng quan của MIS
+│   ├── benchmark/                      # B3: kết quả đo độ trễ (trước, sau tối ưu)
 │   └── diagrams/                     
 │       ├── architecture.drawio, .svg      
 │       ├── bpmn.drawio, .svg               
@@ -259,7 +273,8 @@ DE-exercise/
 │   │       │   ├── generate_schema_name.sql  # giữ đúng tên schema silver, gold
 │   │       │   ├── transform_helpers.sql     # đổi tiền, chia band tuổi / thu nhập / FICO
 │   │       │   ├── gold_helpers.sql          # chỉ số KPI dùng chung, % thay đổi, địa điểm, đầu tháng
-│   │       │   └── stream_helpers.sql        # B3: bản mới nhất của bảng gốc ∪ *_changes (SCD1)
+│   │       │   ├── stream_helpers.sql        # B3: bản mới nhất của bảng gốc ∪ *_changes (SCD1)
+│   │       │   └── gold_incremental.sql      # B3: kỳ cần tính lại của gold, lọc dòng chưa lên gold
 │   │       ├── seeds/
 │   │       │   └── dim_mcc.csv         # 109 mã ngành hàng và 12 nhóm
 │   │       └── models/
@@ -285,7 +300,8 @@ DE-exercise/
 │   │   ├── broker.py                   # topic, producer, consumer đọc một lô rồi commit thủ công
 │   │   ├── events.py                   # định dạng message, kiểm tra vỏ message và khoá tham chiếu
 │   │   ├── consume.py                  # nạp lô vào *_changes, dead letter, nhật ký lô, KR1
-│   │   └── produce.py                  # producer giả lập core banking (CLI)
+│   │   ├── produce.py                  # producer giả lập core banking (CLI, có chế độ bắn liên tục)
+│   │   └── bench.py                    # đo độ trễ từ lúc gửi tới lúc lên dashboard
 │   └── etl/                          
 │       ├── extract/
 │       │   └── gold.py                 # câu SQL cố định đọc gold (chỉ đọc), cache theo thời điểm sửa file
@@ -300,12 +316,13 @@ DE-exercise/
 │   │   ├── test_load.py                # ghi lại an toàn, upsert nhật ký, bảo trì Delta, dọn log
 │   │   ├── test_transform.py           # check_silver, check_gold
 │   │   ├── test_dags.py                # cc_source_guard, cc_maintenance, cc_stream
-│   │   ├── test_stream.py              # B3: message, K1/K2, ghi chỉ thêm, nạp lô, đọc lại sau lỗi
+│   │   ├── test_stream.py              # B3: message, K1/K2, ghi chỉ thêm, nạp lô, đọc lại sau lỗi, đo độ trễ
 │   │   └── test_etl.py                 # SQL API, báo cáo, cache
 │   └── dbt/silver/                     # test SQL của dbt, tên file bắt đầu bằng mã rule
 │       ├── su1_user.sql
 │       ├── sc1_card.sql
 │       ├── sm1_mcc_coverage.sql
+│       ├── st1_txn_key.sql
 │       ├── st2_txn_values.sql
 │       ├── st3_txn_anomalies.sql
 │       └── ss1_no_pii_columns.sql
@@ -316,6 +333,8 @@ DE-exercise/
 ```
 
 ## 10. Quick Start:
+
+Lệnh chạy đầy đủ của B1, B2, B3 và kịch bản trình bày: [docs/HUONG_DAN_CHAY.md](docs/HUONG_DAN_CHAY.md).
 
 Yêu cầu: Docker Desktop với 6 GB RAM, 3 file nguồn trong `data/` (`sd254_users.json`, `sd254_cards.csv`, `credit_card_transactions-ibm_v2.csv`).
 
@@ -495,11 +514,12 @@ docker compose -f docker/docker-compose.yml exec airflow-scheduler python -m src
 | `update-user --user N [--income --debt --fico --address …]` | Sửa thông tin user |
 | `new-card --user N [--brand --type --limit]` | Thêm thẻ cho user (kèm sửa số thẻ của user) |
 | `update-card --user N --card M [--limit --pin-year --dark-web …]` | Sửa thông tin thẻ |
-| `txn --user N --card M [--count --amount --channel --fraud --date]` | Thêm giao dịch (mặc định vào ngày dữ liệu cuối) |
+| `txn --user N --card M [--count --amount --channel --fraud --date]` | Thêm giao dịch (mặc định vào ngày mô phỏng) |
+| `load [--tps 50 --minutes 0 --speed 1]` | Bắn liên tục: giao dịch đều mỗi giây, thêm user, thẻ, sửa thông tin mỗi phút; Ctrl+C để dừng |
 | `bad` | Gửi 2 message lỗi để thấy dead letter |
 | `peek [--topic cc.dead_letter]` | Xem message cuối của một topic (che số thẻ, CVV) |
 
-Khoảng 2–3 phút sau, dashboard tự tải lại (ô "Dữ liệu mới lúc …" ở đầu trang chuyển xanh). Chu kỳ dashboard kiểm tra dữ liệu mới chọn ở ô "Cập nhật mỗi … giây" cạnh đó; dữ liệu chỉ được tải lại khi gold thật sự đổi. Trạng thái các lô nạp, độ trễ và message lỗi ở trang **Báo cáo → Báo cáo dữ liệu stream**; lag của consumer group: `python -m src.stream.consume status`.
+Khoảng 1 phút sau, dashboard tự tải lại (ô "Dữ liệu mới lúc …" ở đầu trang chuyển xanh); chu kỳ kiểm tra chọn ở ô "Cập nhật mỗi … giây" cạnh đó. Đo độ trễ: `python -m src.stream.bench --tps 50 --minutes 10 --label <tên>`. Trạng thái các lô nạp, độ trễ và message lỗi ở trang **Báo cáo → Báo cáo dữ liệu stream**; lag của consumer group: `python -m src.stream.consume status`.
 
 Dashboard MIS có 5 trang. Chọn khoảng ngày (Từ – Đến) ở đầu trang cho mọi biểu đồ có thời gian; biểu đồ xếp hạng có ô chọn top N; di chuột vào ô số liệu, tiêu đề biểu đồ hay tiêu đề cột để xem định nghĩa; mọi biểu đồ có tên trục ngang và trục dọc.
 

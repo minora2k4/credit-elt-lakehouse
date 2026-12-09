@@ -1,7 +1,7 @@
 """Unit test luồng B3: định dạng message Kafka, kiểm tra từng bản ghi, khoá tham chiếu, ghi chỉ thêm theo offset, nạp một lô (Kafka và RustFS giả lập)."""
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import duckdb
@@ -289,3 +289,35 @@ def test_ingest_without_messages_writes_nothing(stream_lake: dict, monkeypatch: 
     assert result["read"] == 0
     assert not DeltaTable.is_deltatable(stream_lake["uris"]["stream_audit"])
     assert stream_lake["commits"] == []
+
+
+def test_latency_counts_each_transaction_from_send_to_first_publish_that_shows_it() -> None:
+    from src.stream.bench import latency_stats
+
+    sent = [(10.0, 4), (20.0, 6)]  # 4 giao dịch gửi lúc 10s, 2 giao dịch lúc 20s
+    publishes = [(15.0, 3), (40.0, 6)]  # gold lúc 15s có 3 giao dịch mới, lúc 40s có đủ 6
+
+    stats = latency_stats(sent, publishes)
+
+    # 3 giao dịch trễ 5s, giao dịch thứ 4 trễ 30s, 2 giao dịch sau trễ 20s
+    assert (stats["events"], stats["visible"]) == (6, 6)
+    assert stats["mean"] == pytest.approx((3 * 5 + 30 + 2 * 20) / 6)
+    assert (stats["p50"], stats["p95"], stats["max"]) == (5.0, 30.0, 30.0)  # [5, 5, 5, 20, 20, 30]
+
+
+def test_latency_ignores_transactions_not_yet_on_gold() -> None:
+    from src.stream.bench import latency_stats
+
+    stats = latency_stats([(10.0, 5)], [(12.0, 2)])
+
+    assert (stats["events"], stats["visible"], stats["max"]) == (5, 2, 2.0)
+
+
+def test_load_only_uses_cards_open_on_the_simulated_day() -> None:
+    from src.stream.produce import card_is_open
+
+    card = {"Acct Open Date": "03/2018", "Expires": "02/2020"}
+
+    assert card_is_open(card, date(2020, 2, 29))
+    assert not card_is_open(card, date(2020, 3, 1))
+    assert not card_is_open(card, date(2018, 2, 28))

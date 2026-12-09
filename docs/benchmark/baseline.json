@@ -1,0 +1,115 @@
+{
+  "label": "baseline",
+  "started_at": "2026-12-08T22:12:47.041173+00:00",
+  "tps": 50.0,
+  "minutes": 10.0,
+  "latency_seconds": {
+    "events": 29989,
+    "visible": 29989,
+    "mean": 99.62683917813138,
+    "p50": 99.98428297042847,
+    "p95": 136.9836986064911,
+    "p99": 144.48068690299988,
+    "max": 150.39855313301086
+  },
+  "publishes": 9,
+  "publish_gap_mean": 81.44659298658371,
+  "transactions_per_publish": 3332.1111111111113,
+  "sent": {
+    "transactions": 29989,
+    "users": 19,
+    "cards": 58
+  },
+  "seen_on_mis": {
+    "transactions": 29989,
+    "customers": 19,
+    "cards": 58
+  },
+  "stages": {
+    "runs": 9,
+    "runs_with_dbt": 9,
+    "run_mean": 79.44627177777778,
+    "run_max": 86.010513,
+    "tasks": {
+      "check_lake_idle": 0.1397652222222222,
+      "ensure_topics_and_tables": 0.7867645555555556,
+      "ingest_user_events": 5.965471888888889,
+      "ingest_card_events": 5.921507222222222,
+      "ingest_txn_events": 6.393167333333333,
+      "has_new_events": 0.9267745555555555,
+      "dq_stream": 1.4567028888888889,
+      "clear_dbt_results": 0.13775733333333334,
+      "dbt_silver": 6.653304777777778,
+      "dbt_test": 16.385081666666665,
+      "check_silver": 4.711226,
+      "dbt_gold": 19.40223044444444,
+      "check_gold": 1.4518535555555556,
+      "publish_ops": 1.2215384444444444
+    }
+  },
+  "timeline": [
+    {
+      "at": 1796768037.287059,
+      "seen_at": 1796768037.855112,
+      "transactions": 340,
+      "customers": 0,
+      "cards": 0
+    },
+    {
+      "at": 1796768110.660622,
+      "seen_at": 1796768111.1810837,
+      "transactions": 4304,
+      "customers": 2,
+      "cards": 6
+    },
+    {
+      "at": 1796768191.201344,
+      "seen_at": 1796768191.6715064,
+      "transactions": 8061,
+      "customers": 4,
+      "cards": 13
+    },
+    {
+      "at": 1796768275.101202,
+      "seen_at": 1796768275.4955082,
+      "transactions": 12027,
+      "customers": 7,
+      "cards": 22
+    },
+    {
+      "at": 1796768352.70672,
+      "seen_at": 1796768353.29111,
+      "transactions": 16356,
+      "customers": 10,
+      "cards": 30
+    },
+    {
+      "at": 1796768438.231809,
+      "seen_at": 1796768438.655895,
+      "transactions": 20144,
+      "customers": 12,
+      "cards": 37
+    },
+    {
+      "at": 1796768515.4415,
+      "seen_at": 1796768515.9804564,
+      "transactions": 24488,
+      "customers": 15,
+      "cards": 46
+    },
+    {
+      "at": 1796768601.965519,
+      "seen_at": 1796768602.4064162,
+      "transactions": 28314,
+      "customers": 18,
+      "cards": 54
+    },
+    {
+      "at": 1796768688.859803,
+      "seen_at": 1796768689.2906814,
+      "transactions": 29989,
+      "customers": 19,
+      "cards": 58
+    }
+  ]
+}

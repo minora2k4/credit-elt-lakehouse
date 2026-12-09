@@ -32,7 +32,7 @@ from src.stream.events import OP_CREATE, OP_UPDATE, PARENT_MISSING, Event, Event
 log = logging.getLogger("stream")
 
 SOURCES_ORDER: list[str] = ["users", "cards", "transactions"]  # thẻ mới cần user đã nạp, giao dịch mới cần thẻ đã nạp
-STEPS: list[str] = ["ensure", *SOURCES_ORDER, "dq", "status"]
+STEPS: list[str] = ["batch", *SOURCES_ORDER, "status"]
 MCC_SEED_FILE = PROJECT_DIR / "src" / "elt" / "transform" / "seeds" / "dim_mcc.csv"
 AUDIT_KEYS: list[str] = ["batch_id", "topic", "partition"]
 STATUS_SUCCESS: str = "success"
@@ -625,6 +625,28 @@ def has_pending_changes() -> bool:
     return bool(pending)
 
 
+def run_batch(batch_id: str) -> bool:
+    """Một lượt nạp của cc_stream trong một tiến trình: tạo topic nếu thiếu → users → cards → transactions → KR1.
+
+    Thứ tự users → cards → transactions để thẻ mới thấy user mới, giao dịch mới thấy thẻ mới. Bảng ``*_changes`` rỗng do
+    ``cc_elt`` tạo (``check_prerequisites``), nên không kiểm lại mỗi lượt.
+
+    Args:
+        batch_id: Mã lần chạy.
+
+    Returns:
+        True nếu cần dựng lại silver, gold (lượt này có ghi, hoặc lượt trước nạp xong nhưng dbt lỗi).
+
+    Raises:
+        DQError: Khi K3 hoặc KR1 không đạt.
+    """
+    broker.ensure_topics()
+    results = [ingest_events(source, batch_id) for source in SOURCES_ORDER]
+    if any(result["read"] for result in results):
+        dq_stream(batch_id)
+    return any(result["written"] for result in results) or has_pending_changes()
+
+
 def print_status() -> None:
     """In lag của group cc_stream theo topic và 10 lô gần nhất trong ops/stream_audit."""
     consumer = broker.create_consumer()
@@ -642,17 +664,14 @@ def print_status() -> None:
 
 
 def main() -> None:
-    """Chạy từ dòng lệnh: ``python -m src.stream.consume {ensure|users|cards|transactions|dq|status} [--batch-id ID]``."""
+    """Chạy từ dòng lệnh: ``python -m src.stream.consume {batch|users|cards|transactions|status} [--batch-id ID]``."""
     setup_logging()
     parser = argparse.ArgumentParser(description="Nạp sự kiện Kafka vào bảng *_changes, đối soát lô, xem trạng thái")
     parser.add_argument("step", choices=STEPS)
     parser.add_argument("--batch-id")
     args = parser.parse_args()
-    if args.step == "ensure":
-        broker.ensure_topics()
-        ensure_change_tables()
-    elif args.step == "dq":
-        dq_stream(args.batch_id or new_batch_id())
+    if args.step == "batch":
+        print(f"Cần dựng lại silver, gold: {run_batch(args.batch_id or new_batch_id())}")
     elif args.step == "status":
         print_status()
     else:

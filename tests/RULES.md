@@ -38,7 +38,7 @@ Mã: SU = chủ thẻ, SC = thẻ, SM = MCC, ST = giao dịch, SS = bảo mật,
 | SU1 | error | Hợp lệ, nhất quán | `fico_score` 300–850; thu nhập > 0; nợ ≥ 0; `birth_year` 1900–2010; `current_age` lệch không quá 1 so với 2020 − `birth_year` (tuổi lấy từ bản mới nhất của `users` ∪ `users_changes`) | `su1_user.sql` |
 | SC1 | error | Hợp lệ, nhất quán | `card_brand` thuộc 4 hãng; `card_type` thuộc 3 loại; hạn mức ≥ 0; tháng hết hạn không trước tháng mở tài khoản | 2 `accepted_values` + `sc1_card.sql` |
 | SM1 | error | Đầy đủ | `dim_mcc.mcc` duy nhất, không rỗng; mọi mã có nhóm thuộc 12 nhóm; mọi MCC trong giao dịch đều có trong `dim_mcc` | `unique`, 2 `not_null`, `accepted_values` + `sm1_mcc_coverage.sql` |
-| ST1 | error | Khoá | `txn_key` duy nhất, không rỗng | `unique`, `not_null` |
+| ST1 | error | Khoá | `txn_key` duy nhất, không rỗng | `st1_txn_key.sql` |
 | ST2 | error | Hợp lệ, nhất quán | `txn_date` không trước 1991-01-01; `amount_usd` trong ±100,000; dòng online không có bang, nước, zip; kênh `Online` thì thành phố là `ONLINE`; có bang thì zip đủ 5 số; mã bang thuộc 52 giá trị đã biết; mỗi lỗi trong `error_list` thuộc 7 loại đã biết | `st2_txn_values.sql` |
 | ST3 | warn | Bất thường | Giao dịch nằm ngoài khoảng từ tháng mở tài khoản đến tháng hết hạn của thẻ (1,643 dòng); kênh Chip nhưng thành phố `ONLINE` (7,601 dòng). Đo được 9,240 dòng (4 dòng thuộc cả hai). Dữ liệu synthetic nên chỉ cảnh báo | `st3_txn_anomalies.sql` |
 | SS1 | error | Bảo mật | Schema `silver` không có cột `person`, `address`, `apartment`, `latitude`, `longitude`, `birth_month`, `cvv`, `card_number`, `pan`; `pan_token` không phải dãy 15–16 số | `ss1_no_pii_columns.sql` |
@@ -67,7 +67,7 @@ Phần bản ghi (`data`) kiểm bằng **chính rule của B1**, áp cho từng
 | K3 | error | Bảo mật | Bảng sắp ghi (`users_changes`, `cards_changes`) không có cột PII trực tiếp, CVV, PAN và không có giá trị là dãy 15–16 chữ số. Không đạt thì không ghi, không commit offset | `consume.py` (`forbidden_values`) |
 | KR1 | error | Đối soát | Mỗi partition của lô: số message đọc = số ghi + số bị loại, và đúng chừng ấy offset có trong bảng `*_changes` (users kiểm cả `users_pii_changes`) | `consume.py` (`dq_stream`) |
 
-Sau KR1, `cc_stream` chạy lại các rule silver và gold ở trên (S\*, SR1, GR1, GR2, GS1) trên dữ liệu đã gộp thay đổi.
+Sau KR1, `cc_stream` chạy lại các rule silver và gold ở trên (S\*, SR1, GR1, GR2, GS1). Rule trên giao dịch (ST1–ST3, SM1, SR1) chỉ xét các dòng chưa lên gold (`loaded_at` ≥ mốc của `gold.agg_txn_daily`): gold chỉ được dựng sau khi silver đạt, nên dòng cũ hơn đã đạt ở lượt trước. `cc_elt` kiểm cả bảng.
 
 ## 5. Rule MIS dùng
 

@@ -1,0 +1,192 @@
+{
+  "label": "optimized",
+  "started_at": "2026-12-08T22:48:24.621395+00:00",
+  "tps": 50.0,
+  "minutes": 10.0,
+  "latency_seconds": {
+    "events": 29998,
+    "visible": 29998,
+    "mean": 38.34543671451558,
+    "p50": 38.319350481033325,
+    "p95": 51.85535669326782,
+    "p99": 53.975666522979736,
+    "max": 57.53584098815918
+  },
+  "publishes": 21,
+  "publish_gap_mean": 29.895680594444276,
+  "transactions_per_publish": 1428.4761904761904,
+  "sent": {
+    "transactions": 29998,
+    "users": 19,
+    "cards": 58
+  },
+  "seen_on_mis": {
+    "transactions": 29998,
+    "customers": 19,
+    "cards": 58
+  },
+  "stages": {
+    "runs": 21,
+    "runs_with_dbt": 21,
+    "run_mean": 27.45882419047619,
+    "run_max": 31.766571,
+    "tasks": {
+      "check_lake_idle": 0.12461338095238095,
+      "ingest_events": 4.579878857142857,
+      "dbt_silver": 6.880258476190477,
+      "check_silver": 1.2447448095238096,
+      "dbt_gold": 7.51246019047619,
+      "check_gold": 1.349832142857143,
+      "publish_ops": 1.552255619047619
+    }
+  },
+  "timeline": [
+    {
+      "at": 1796770157.818588,
+      "seen_at": 1796770158.3045015,
+      "transactions": 1479,
+      "customers": 0,
+      "cards": 1
+    },
+    {
+      "at": 1796770189.080168,
+      "seen_at": 1796770189.6524043,
+      "transactions": 2971,
+      "customers": 1,
+      "cards": 4
+    },
+    {
+      "at": 1796770218.520901,
+      "seen_at": 1796770219.073989,
+      "transactions": 4410,
+      "customers": 2,
+      "cards": 7
+    },
+    {
+      "at": 1796770248.017462,
+      "seen_at": 1796770248.4040732,
+      "transactions": 5919,
+      "customers": 3,
+      "cards": 10
+    },
+    {
+      "at": 1796770279.708644,
+      "seen_at": 1796770280.2986982,
+      "transactions": 7490,
+      "customers": 4,
+      "cards": 13
+    },
+    {
+      "at": 1796770307.885777,
+      "seen_at": 1796770308.123137,
+      "transactions": 8940,
+      "customers": 5,
+      "cards": 16
+    },
+    {
+      "at": 1796770337.594215,
+      "seen_at": 1796770337.9915655,
+      "transactions": 10450,
+      "customers": 6,
+      "cards": 19
+    },
+    {
+      "at": 1796770367.990833,
+      "seen_at": 1796770368.3704145,
+      "transactions": 11945,
+      "customers": 7,
+      "cards": 22
+    },
+    {
+      "at": 1796770397.65337,
+      "seen_at": 1796770398.2084806,
+      "transactions": 13427,
+      "customers": 8,
+      "cards": 25
+    },
+    {
+      "at": 1796770426.799933,
+      "seen_at": 1796770427.0492969,
+      "transactions": 14949,
+      "customers": 9,
+      "cards": 28
+    },
+    {
+      "at": 1796770462.163576,
+      "seen_at": 1796770462.5260239,
+      "transactions": 16758,
+      "customers": 10,
+      "cards": 31
+    },
+    {
+      "at": 1796770491.380954,
+      "seen_at": 1796770491.8854852,
+      "transactions": 18150,
+      "customers": 12,
+      "cards": 36
+    },
+    {
+      "at": 1796770519.584683,
+      "seen_at": 1796770519.7128184,
+      "transactions": 19520,
+      "customers": 12,
+      "cards": 37
+    },
+    {
+      "at": 1796770547.954054,
+      "seen_at": 1796770548.0475972,
+      "transactions": 20952,
+      "customers": 13,
+      "cards": 40
+    },
+    {
+      "at": 1796770577.200146,
+      "seen_at": 1796770577.3956752,
+      "transactions": 22455,
+      "customers": 14,
+      "cards": 43
+    },
+    {
+      "at": 1796770607.955017,
+      "seen_at": 1796770608.2805765,
+      "transactions": 23978,
+      "customers": 15,
+      "cards": 46
+    },
+    {
+      "at": 1796770638.080442,
+      "seen_at": 1796770638.6515477,
+      "transactions": 25469,
+      "customers": 16,
+      "cards": 49
+    },
+    {
+      "at": 1796770669.011907,
+      "seen_at": 1796770669.5569878,
+      "transactions": 26981,
+      "customers": 17,
+      "cards": 52
+    },
+    {
+      "at": 1796770697.591481,
+      "seen_at": 1796770697.9353895,
+      "transactions": 28444,
+      "customers": 18,
+      "cards": 55
+    },
+    {
+      "at": 1796770727.689901,
+      "seen_at": 1796770728.2620223,
+      "transactions": 29925,
+      "customers": 19,
+      "cards": 58
+    },
+    {
+      "at": 1796770755.7322,
+      "seen_at": 1796770756.114353,
+      "transactions": 29998,
+      "customers": 19,
+      "cards": 58
+    }
+  ]
+}

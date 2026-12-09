@@ -3,3 +3,4 @@
 select distinct f.mcc
 from {{ ref('fct_transactions') }} as f
 anti join {{ ref('dim_mcc') }} as m using (mcc)
+where {{ unpublished_transactions('f') }}
